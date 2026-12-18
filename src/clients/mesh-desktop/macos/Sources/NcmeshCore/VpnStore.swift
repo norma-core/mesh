@@ -1,0 +1,2074 @@
+import AppKit
+import Foundation
+import NetworkExtension
+import Observation
+
+/// Central `@MainActor @Observable` application coordinator driving the Menu Bar Popover
+/// and Desktop Dashboard SwiftUI surfaces, backed by:
+/// - `.liveLocal`: real in-process Rust `ncmesh-vpn-core` engine off `@MainActor` via `LiveEngineActor` (default)
+/// - `.systemExtension`: macOS `NETunnelProviderManager` + `OSSystemExtensionManager` via `TunnelController` & `ExtensionIPCClient`
+/// - `.preview`: explicit opt-in deterministic demo scenarios via `PreviewScenarioEngine`
+@MainActor
+@Observable
+public final class VpnStore {
+    // MARK: - Configuration & Dependencies
+
+    public let settings: NcmeshSettings
+    private let liveEngine: LiveEngineActor
+    private let tunnelController: TunnelController
+
+    private var heartbeatTask: Task<Void, Never>?
+    private var reprobeTasks: [String: Task<Void, Never>] = [:]
+    private var operationChain: Task<Void, Never>?
+    private var heartbeatPollInFlightGeneration: UInt64?
+    private var pollGenerationCounter: UInt64 = 0
+    private var isExtensionToggleInFlight: Bool = false
+    @ObservationIgnored private nonisolated(unsafe) var willTerminateObserver: (any NSObjectProtocol)?
+
+    private var liveDiagnosticsCache: String?
+    private var liveShareUriCache: String?
+    private var lastLiveShareOptions: ShareUriOptions?
+    private var detectedTunnelInterfaceName: String?
+    private var shouldAutoDetectSystemExtension: Bool = false
+    private var isShutDown: Bool = false
+
+    private static let timestampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+
+    // MARK: - Mode & Navigation State
+
+    public var engineMode: EngineMode = .liveLocal
+    public var isLiveEngineAvailable: Bool = true
+    public var lastEngineError: String?
+    public var extensionConnectionStatus: NEVPNStatus = .invalid
+    public var backgroundExtensionStatus: NEVPNStatus = .invalid
+
+    public var selectedTab: MainTab = .peers
+    public var eventFilter: EventFilter = .all
+    public var peerSearchQuery: String = ""
+    public var scenario: DemoScenario = .healthy
+    public var isLiveStreamEnabled: Bool = true
+
+    // MARK: - Tunnel & Routing State
+
+    public var vpnEnabled: Bool = true
+    public var relayOnly: Bool = false
+    public var exitNodeId: String? = nil
+    public var splitDnsEnabled: Bool = true
+    public var ipv4CgnatEnabled: Bool = true
+
+    public var selectedPeerId: String? = nil {
+        didSet {
+            if oldValue != selectedPeerId {
+                selectedHopIndex = nil
+            }
+        }
+    }
+    public var selectedHopIndex: Int? = nil
+
+    // MARK: - Telemetry & Counters
+
+    public var uptimeSeconds: Int = 0
+    public var rekeySecondsRemaining: Int? = nil
+    public var totalRekeys: UInt64 = 0
+    public var dnsRefreshSecondsRemaining: Int = 0
+    public var downMbps: Double = 0.0
+    public var upMbps: Double = 0.0
+    public var spoofDrops: UInt64 = 0
+    public var dnsQueriesAnswered: UInt64 = 0
+    public var nonIpDropsTotal: UInt64 = 0
+    public var configuredUdpRelays: Int = 0
+    public var configuredTcpRelays: Int = 0
+    public var healthyRelaysCount: Int = 0
+    public var relaysTotal: Int = 0
+    public var underlayExcludedIps: [String] = []
+    public var localListenAddress: String = ""
+
+    // MARK: - Domain Collections & Identity
+
+    public var localIdentity: LocalIdentity
+    public var posture: TunnelPosture
+    public var capacity: RelayCapacityMetrics
+    public var onboarding: ExtensionOnboardingState
+
+    public var peers: [PeerItem]
+    public var relays: [RelayItem]
+    public var events: [MeshLogEvent]
+
+    // MARK: - Form Inputs (Pair & Share / Relays)
+
+    public var shareOptions: ShareUriOptions = ShareUriOptions() {
+        didSet {
+            if (engineMode == .liveLocal || engineMode == .systemExtension), oldValue != shareOptions {
+                enqueueOperation { [weak self] in
+                    await self?.refreshShareUriAsync()
+                }
+            }
+        }
+    }
+
+    public var importUriText: String = ""
+    public var lastImportedUriRedacted: String = ""
+    public var newRelayAddress: String = ""
+    public var newRelayProtocol: RelayProtocol = .udp
+
+    // MARK: - Initialization & Shutdown
+
+    public init(
+        settings: NcmeshSettings = .standard,
+        initialMode: EngineMode = .liveLocal,
+        autoStartHeartbeat: Bool = true,
+        backendFactory: (@Sendable (NcmeshSettings) throws -> any VpnEngineBackend)? = nil,
+        tunnelController: TunnelController? = nil,
+        autoDetectSystemExtension: Bool? = nil
+    ) {
+        self.settings = settings
+        self.liveEngine = LiveEngineActor(
+            settings: settings,
+            backendFactory: backendFactory ?? { cfg in
+                try VpnFFIBridge(settings: cfg)
+            }
+        )
+        self.tunnelController = tunnelController ?? TunnelController(settings: settings)
+        self.shouldAutoDetectSystemExtension = autoDetectSystemExtension
+            ?? (initialMode == .liveLocal && backendFactory == nil && settings.bundle.stateDirectoryOverridePath == nil)
+        self.engineMode = initialMode
+        self.dnsRefreshSecondsRemaining = settings.telemetry.dnsRefreshIntervalSeconds
+
+        let defaultOverlayV6Cidr = settings.defaultOverlayIpv6Cidr()
+        let defaultCgnatV4Cidr = settings.defaultCgnatIpv4Cidr()
+        self.localIdentity = Self.emptyLocalIdentity()
+        self.posture = TunnelPosture(
+            interfaceName: settings.tunnel.defaultInterfaceName,
+            interfaceModeLabel: "In-Process (ncmesh-vpn-core)",
+            overlaySubnet: "\(defaultOverlayV6Cidr) (ULA /128)",
+            cgnatSubnet: defaultCgnatV4Cidr,
+            overlayIpv6PrefixCidr: defaultOverlayV6Cidr,
+            overlayIpv6ShiftReason: nil,
+            cgnatIpv4ShiftReason: nil,
+            dnsServersSummary: "\(settings.tunnel.dnsServerIpv6) · \(settings.tunnel.dnsServerIpv4)",
+            mtuBytes: settings.tunnelMtuBytes(),
+            identitySeedPosture: "0600 State Dir",
+            loopGuardPosture: "In-Process UDP Socket",
+            peerTimeoutPosture: "\(settings.tunnel.peerTimeoutSeconds) s (ncmesh \(settings.bundle.versionString))",
+            hubCapacitySummary: settings.hubCapacitySummary(mtuBytes: settings.tunnelMtuBytes())
+        )
+        self.capacity = RelayCapacityMetrics(
+            dynamicTcpTrunksUsed: 0,
+            dynamicTcpTrunksMax: settings.capacity.dynamicTcpTrunksMax,
+            inFlightQueriesUsed: 0,
+            inFlightQueriesMax: settings.capacity.inFlightQueriesMax,
+            perPeerUdpCap: settings.capacity.perPeerLearnedUdpCap,
+            perPeerTcpCap: settings.capacity.perPeerLearnedTcpCap
+        )
+        self.onboarding = ExtensionOnboardingState(
+            statusMessage: "macOS requires one-time approval to create \(settings.tunnel.defaultInterfaceName) without sudo."
+        )
+        self.peers = []
+        self.relays = []
+        self.events = []
+
+        self.tunnelController.onWake = { [weak self] in
+            self?.handleSystemWake()
+        }
+        self.tunnelController.onStatusChange = { [weak self] status in
+            self?.handleExtensionStatusChange(status)
+        }
+
+        self.willTerminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleApplicationWillTerminate()
+            }
+        }
+
+        activateMode(initialMode, isInitialLaunch: true)
+
+        if autoStartHeartbeat {
+            startHeartbeat()
+        }
+    }
+
+    deinit {
+        if let willTerminateObserver {
+            NotificationCenter.default.removeObserver(willTerminateObserver)
+        }
+    }
+
+    /// Gracefully stops timers and shuts down the live Rust engine off `@MainActor`.
+    public func shutdown() {
+        guard !isShutDown else { return }
+        isShutDown = true
+        stopHeartbeat()
+        vpnEnabled = false
+        let engine = liveEngine
+        enqueueOperation {
+            await engine.shutdown()
+        }
+    }
+
+    /// Async shutdown hook awaiting full engine lease flush and session teardown.
+    public func shutdownAsync() async {
+        shutdown()
+        await waitForPendingOperations()
+    }
+
+    /// Awaits all currently queued async live/extension operations (for deterministic tests).
+    public func waitForPendingOperations() async {
+        await operationChain?.value
+    }
+
+    private func handleApplicationWillTerminate() {
+        guard !isShutDown else { return }
+        isShutDown = true
+        stopHeartbeat()
+        operationChain?.cancel()
+        operationChain = nil
+        let engine = liveEngine
+        let timeout = settings.terminateTimeoutSeconds()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            engine.shutdownImmediately()
+            group.leave()
+        }
+        _ = group.wait(timeout: .now() + timeout)
+    }
+
+    // MARK: - Computed Properties for SwiftUI
+
+    /// Non-optional binding helper for SwiftUI `Picker` (`""` means Off).
+    public var exitNodeSelection: String {
+        get { exitNodeId ?? "" }
+        set { setExitNode(newValue.isEmpty ? nil : newValue) }
+    }
+
+    public var connectionStatus: ConnectionStatus {
+        guard vpnEnabled else { return .offline }
+        if engineMode == .systemExtension && (extensionConnectionStatus == .connecting || extensionConnectionStatus == .reasserting) {
+            return .reconnecting
+        }
+        if engineMode == .preview && scenario == .wake {
+            return .reconnecting
+        }
+        if peers.contains(where: { $0.status == .reconnecting }) && onlinePeers.isEmpty {
+            return .reconnecting
+        }
+        return .connected
+    }
+
+    public var connectionStatusTone: SemanticTone {
+        guard vpnEnabled else { return .neutral }
+        if engineMode == .preview && (scenario == .wake || scenario == .corp) {
+            return .warn
+        }
+        if connectionStatus == .reconnecting {
+            return .warn
+        }
+        return .ok
+    }
+
+    public var menuBarTitle: String {
+        connectionStatus.displayTitle
+    }
+
+    public var menuBarModeLabel: String {
+        if let exit = exitNodeId, !exit.isEmpty {
+            let label = resolvePeer(exit)?.displayLabel ?? exit
+            return "Exit: \(label)"
+        }
+        return relayOnly ? "Relay-Only" : "Mesh"
+    }
+
+    public var localListenPort: String? {
+        let trimmed = localListenAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let portSubstring: Substring
+        if trimmed.hasPrefix("[") {
+            guard let closeBracket = trimmed.firstIndex(of: "]") else { return nil }
+            let afterBracket = trimmed[trimmed.index(after: closeBracket)...]
+            guard afterBracket.hasPrefix(":") else { return nil }
+            portSubstring = afterBracket.dropFirst()
+        } else {
+            guard let colon = trimmed.lastIndex(of: ":"),
+                  trimmed.firstIndex(of: ":") == colon else {
+                return nil
+            }
+            portSubstring = trimmed[trimmed.index(after: colon)...]
+        }
+        let port = String(portSubstring)
+        guard !port.isEmpty, port.allSatisfy(\.isNumber), let num = UInt16(port), num > 0 else {
+            return nil
+        }
+        return port
+    }
+
+    public var localListenSummary: String? {
+        if let port = localListenPort {
+            return "UDP :\(port)"
+        }
+        let trimmed = localListenAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : "UDP \(trimmed)"
+    }
+
+    public var menuBarSubtitle: String {
+        switch engineMode {
+        case .liveLocal:
+            if vpnEnabled {
+                if let port = localListenPort {
+                    return "Live Mesh · UDP :\(port) · \(formattedUptime)"
+                }
+                return "Live Mesh · \(formattedUptime)"
+            }
+            return lastEngineError == nil ? "Live Mesh stopped" : "Live Mesh error"
+        case .preview, .systemExtension:
+            if vpnEnabled {
+                return "\(posture.interfaceName) · MTU \(posture.mtuBytes) · \(formattedUptime)"
+            }
+            return "Tunnel stopped · \(posture.interfaceName) idle"
+        }
+    }
+
+    public var underlayLabel: String {
+        guard vpnEnabled else { return "Offline" }
+        switch engineMode {
+        case .liveLocal:
+            if let port = localListenPort {
+                return "UDP :\(port)"
+            }
+            return "UDP"
+        case .systemExtension:
+            return "System Ext · \(posture.interfaceName)"
+        case .preview:
+            if scenario == .corp {
+                return "\(settings.tunnel.defaultUnderlayInterface) · TCP/443"
+            }
+            return "\(settings.tunnel.defaultUnderlayInterface) · UDP"
+        }
+    }
+
+    public var windowStatusLabel: String {
+        guard vpnEnabled else { return "Offline" }
+        if connectionStatus == .reconnecting {
+            return "Reconnecting…"
+        }
+        if let exit = exitNodeId, !exit.isEmpty {
+            let exitName = resolvePeer(exit)?.name ?? "\(exit).mesh"
+            return "Online · Exit \(exitName)"
+        }
+        if relayOnly {
+            return "Connected · Relay-Only"
+        }
+        if engineMode == .liveLocal {
+            return "Online · Live Mesh"
+        }
+        return "Online · Direct & Relayed"
+    }
+
+    public var extensionStatusLabel: String {
+        switch engineMode {
+        case .liveLocal:
+            return vpnEnabled ? "Live Mesh (no utun)" : "Live Mesh Stopped"
+        case .systemExtension:
+            return vpnEnabled ? "\(posture.interfaceName) Active" : "\(posture.interfaceName) Offline"
+        case .preview:
+            return vpnEnabled ? "\(posture.interfaceName) Demo" : "\(posture.interfaceName) Offline"
+        }
+    }
+
+    public var exitNodeHint: String {
+        if let exit = exitNodeId, !exit.isEmpty {
+            let exitName = resolvePeer(exit)?.name ?? "\(exit).mesh"
+            return "Full tunnel · 0/0 via \(exitName)"
+        }
+        return "Overlay only (\(posture.overlayIpv6PrefixCidr))"
+    }
+
+    public var onlinePeers: [PeerItem] {
+        guard vpnEnabled else { return [] }
+        return peers.filter { $0.isOnline }
+    }
+
+    public var directPeerCount: Int {
+        onlinePeers.filter { $0.isDirect }.count
+    }
+
+    public var relayedPeerCount: Int {
+        max(0, onlinePeers.count - directPeerCount)
+    }
+
+    public var eligibleExitPeers: [PeerItem] {
+        peers.filter { $0.canExit }
+    }
+
+    public var filteredPeers: [PeerItem] {
+        let query = peerSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else { return peers }
+        return peers.filter { peer in
+            peer.name.lowercased().contains(query)
+                || peer.slug.lowercased().contains(query)
+                || peer.ipv6.lowercased().contains(query)
+                || peer.shortId.lowercased().contains(query)
+                || peer.transport.lowercased().contains(query)
+        }
+    }
+
+    public var selectedPeer: PeerItem? {
+        if let id = selectedPeerId, let match = peers.first(where: { $0.id == id }) {
+            return match
+        }
+        return peers.first
+    }
+
+    public var filteredEvents: [MeshLogEvent] {
+        switch eventFilter {
+        case .all:
+            return events
+        case .route:
+            return events.filter { $0.kind == .route }
+        case .security:
+            return events.filter { $0.kind == .security }
+        }
+    }
+
+    public var formattedUptime: String {
+        let hrs = uptimeSeconds / 3600
+        let mins = (uptimeSeconds % 3600) / 60
+        let secs = uptimeSeconds % 60
+        return String(format: "%02d:%02d:%02d", hrs, mins, secs)
+    }
+
+    public var formattedRekeyCountdown: String {
+        guard vpnEnabled, let remaining = rekeySecondsRemaining else { return "—" }
+        let mins = remaining / 60
+        let secs = remaining % 60
+        return String(format: "%02d:%02d", mins, secs)
+    }
+
+    public var formattedThroughputShort: String {
+        guard vpnEnabled else { return "0.0 / 0.0M" }
+        return String(format: "%.1f / %.1fM", downMbps, upMbps)
+    }
+
+    public var peerOnlineSummary: String {
+        "\(onlinePeers.count)/\(peers.count) online"
+    }
+
+    public var healthyRelaysFraction: Double {
+        let total = max(relaysTotal, relays.count)
+        guard total > 0, healthyRelaysCount > 0 else { return 0 }
+        return min(1.0, Double(healthyRelaysCount) / Double(total))
+    }
+
+    public var dynamicTcpTrunksUsed: Int {
+        if engineMode == .liveLocal || engineMode == .systemExtension {
+            return capacity.dynamicTcpTrunksUsed
+        }
+        return relays.filter { $0.proto == .tcp && $0.isPeerScoped }.count
+    }
+
+    public var generatedShareUri: String {
+        switch engineMode {
+        case .liveLocal, .systemExtension:
+            return liveShareUriCache ?? ""
+        case .preview:
+            return PreviewScenarioEngine.buildShareUri(
+                identity: localIdentity,
+                relays: relays,
+                options: shareOptions,
+                relayOnly: relayOnly
+            )
+        }
+    }
+
+    public var parsedImportUri: ParsedPairingUri {
+        UriParser.parse(importUriText, useFfiPreview: engineMode != .preview, settings: settings)
+    }
+
+    public var diagnosticsBundle: String {
+        switch engineMode {
+        case .liveLocal:
+            if let cached = liveDiagnosticsCache, !cached.isEmpty {
+                return cached
+            }
+            let statusLine = lastEngineError.map { "error: \($0)" } ?? "status: \(vpnEnabled ? "running" : "stopped")"
+            return [
+                "ncmesh-macos \(settings.bundle.versionString) · Live Mesh (in-process ncmesh-vpn-core)",
+                "seed: [PRIVATE 0600 — omitted]",
+                "local: \(localIdentity.shortId) · overlay: \(localIdentity.ipv6) · udp: \(localListenAddress.isEmpty ? "unbound" : localListenAddress)",
+                statusLine
+            ].joined(separator: "\n")
+
+        case .systemExtension:
+            if let cached = liveDiagnosticsCache, !cached.isEmpty {
+                return cached
+            }
+            let statusLine = lastEngineError.map { "error: \($0)" } ?? "status: \(vpnEnabled ? "active" : "stopped")"
+            return [
+                "ncmesh-macos \(settings.bundle.versionString) · MeshTunnelExtension (\(posture.interfaceName), MTU \(posture.mtuBytes))",
+                "seed: [PRIVATE 0700 Ext Container — omitted]",
+                "local: \(localIdentity.shortId) · overlay: \(localIdentity.ipv6) · loop-guard: \(posture.loopGuardPosture)",
+                statusLine
+            ].joined(separator: "\n")
+
+        case .preview:
+            return PreviewScenarioEngine.buildDiagnostics(
+                settings: settings,
+                posture: posture,
+                vpnEnabled: vpnEnabled,
+                localIdentity: localIdentity,
+                peers: peers,
+                spoofDrops: spoofDrops,
+                lastImportedUriRedacted: lastImportedUriRedacted
+            )
+        }
+    }
+
+    public func tone(for peer: PeerItem) -> SemanticTone {
+        guard vpnEnabled, peer.status != .offline else { return .neutral }
+        if peer.status == .reconnecting || peer.isTcpFallback {
+            return .warn
+        }
+        if peer.isDirect {
+            return .ok
+        }
+        return .primary
+    }
+
+    public func dotTone(for peer: PeerItem) -> SemanticTone {
+        guard vpnEnabled, peer.status != .offline else { return .neutral }
+        if peer.status == .reconnecting || peer.isTcpFallback {
+            return .warn
+        }
+        return .ok
+    }
+
+    // MARK: - Heartbeat Lifecycle
+
+    public func startHeartbeat() {
+        heartbeatTask?.cancel()
+        let intervalNs = settings.heartbeatNanoseconds()
+        heartbeatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: intervalNs)
+                guard !Task.isCancelled else { break }
+                self?.heartbeatTick()
+            }
+        }
+    }
+
+    public func stopHeartbeat() {
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        cancelAllReprobeTasks()
+    }
+
+    private func cancelAllReprobeTasks() {
+        for (_, task) in reprobeTasks {
+            task.cancel()
+        }
+        reprobeTasks.removeAll()
+    }
+
+    /// Exposed for deterministic unit testing without wall-clock sleeps.
+    public func heartbeatTick() {
+        switch engineMode {
+        case .preview:
+            guard isLiveStreamEnabled, vpnEnabled else { return }
+            let rates = PreviewScenarioEngine.tickTelemetry(
+                peers: &peers,
+                uptimeSeconds: &uptimeSeconds,
+                rekeySecondsRemaining: &rekeySecondsRemaining,
+                dnsRefreshSecondsRemaining: &dnsRefreshSecondsRemaining,
+                settings: settings
+            )
+            downMbps = rates.downMbps
+            upMbps = rates.upMbps
+            syncDerivedPreviewCounts()
+        case .liveLocal:
+            if isLiveStreamEnabled {
+                pollLiveBackendSnapshot()
+            }
+        case .systemExtension:
+            if isLiveStreamEnabled {
+                pollSystemExtensionStatus()
+            }
+        }
+    }
+
+    // MARK: - Engine Mode Switching
+
+    public func setEngineMode(_ mode: EngineMode) {
+        guard mode != engineMode || mode == .liveLocal else { return }
+        if engineMode == .liveLocal && mode != .liveLocal {
+            let engine = liveEngine
+            enqueueOperation {
+                try? await engine.stop()
+            }
+        }
+        activateMode(mode, isInitialLaunch: false)
+    }
+
+    private func activateMode(_ mode: EngineMode, isInitialLaunch: Bool) {
+        lastEngineError = nil
+
+        switch mode {
+        case .preview:
+            engineMode = .preview
+            cancelAllReprobeTasks()
+            pollGenerationCounter &+= 1
+            heartbeatPollInFlightGeneration = nil
+            isExtensionToggleInFlight = false
+            liveDiagnosticsCache = nil
+            liveShareUriCache = nil
+            lastLiveShareOptions = nil
+            localListenAddress = ""
+            uptimeSeconds = settings.telemetry.previewInitialUptimeSeconds
+            rekeySecondsRemaining = settings.telemetry.previewInitialRekeySeconds
+            dnsRefreshSecondsRemaining = settings.telemetry.previewInitialDnsRefreshSeconds
+            downMbps = settings.telemetry.previewInitialDownMbps
+            upMbps = settings.telemetry.previewInitialUpMbps
+            spoofDrops = 0
+            dnsQueriesAnswered = settings.telemetry.previewInitialDnsQueriesAnswered
+            nonIpDropsTotal = 0
+            underlayExcludedIps = []
+            let defaultOverlayV6Cidr = settings.defaultOverlayIpv6Cidr()
+            let defaultCgnatV4Cidr = settings.defaultCgnatIpv4Cidr()
+            detectedTunnelInterfaceName = nil
+            posture.interfaceName = settings.tunnel.defaultInterfaceName
+            posture.interfaceModeLabel = "\(settings.tunnel.defaultInterfaceName) (Demo)"
+            posture.overlayIpv6PrefixCidr = defaultOverlayV6Cidr
+            posture.overlaySubnet = "\(defaultOverlayV6Cidr) (ULA /128)"
+            posture.cgnatSubnet = defaultCgnatV4Cidr
+            posture.overlayIpv6ShiftReason = nil
+            posture.cgnatIpv4ShiftReason = nil
+            posture.addressSpaceProbeSource = "Demo scenario (canonical)"
+            posture.addressSpaceConflicts = []
+            posture.dnsServersSummary = ipv4CgnatEnabled
+                ? "\(settings.tunnel.dnsServerIpv6) · \(settings.tunnel.dnsServerIpv4)"
+                : settings.tunnel.dnsServerIpv6
+            posture.identitySeedPosture = "0700 Ext Container"
+            posture.loopGuardPosture = "Dynamic Excluded Routes"
+            posture.hubCapacitySummary = settings.hubCapacitySummary(mtuBytes: settings.tunnelMtuBytes())
+            capacity = RelayCapacityMetrics(
+                dynamicTcpTrunksUsed: settings.telemetry.previewInitialDynamicTcpTrunks,
+                dynamicTcpTrunksMax: settings.capacity.dynamicTcpTrunksMax,
+                inFlightQueriesUsed: settings.telemetry.previewInitialInFlightQueries,
+                inFlightQueriesMax: settings.capacity.inFlightQueriesMax,
+                perPeerUdpCap: settings.capacity.perPeerLearnedUdpCap,
+                perPeerTcpCap: settings.capacity.perPeerLearnedTcpCap
+            )
+            localIdentity = PreviewScenarioEngine.defaultIdentity()
+            peers = PreviewScenarioEngine.defaultPeers()
+            relays = PreviewScenarioEngine.defaultRelays()
+            events = PreviewScenarioEngine.defaultEvents()
+            selectedPeerId = peers.first(where: { $0.id == "prod-eu-1" })?.id ?? peers.first?.id
+            if importUriText.isEmpty {
+                importUriText = "ncmesh://priv_e4c9a10b3f72...@mesh.normacore.dev:443?tcp=mesh.normacore.dev:443#build-box"
+            }
+            if lastImportedUriRedacted.isEmpty {
+                lastImportedUriRedacted = "ncmesh://priv_e4c9a10b...@mesh.normacore.dev:443?[REDACTED]"
+            }
+            applyScenario(scenario, silent: true)
+            syncDerivedPreviewCounts()
+            if !isInitialLaunch {
+                logEvent(
+                    kind: .route,
+                    title: "Switched to Demo Scenarios (Mock)",
+                    detail: "Simulated peers and telemetry active for offline demonstration.",
+                    tone: .primary
+                )
+            }
+
+        case .liveLocal:
+            engineMode = .liveLocal
+            resetRuntimeState()
+            posture.interfaceModeLabel = "In-Process (ncmesh-vpn-core)"
+            posture.identitySeedPosture = "0600 State Dir"
+            posture.loopGuardPosture = "In-Process UDP Socket"
+            vpnEnabled = true
+
+            let runAutoDetect = isInitialLaunch && shouldAutoDetectSystemExtension
+            enqueueOperation { [weak self] in
+                guard let self, self.engineMode == .liveLocal else { return }
+                if runAutoDetect {
+                    let detected = await self.tunnelController.detectInstalledManagerStatus()
+                    guard self.engineMode == .liveLocal else { return }
+                    self.backgroundExtensionStatus = detected.status
+                    self.extensionConnectionStatus = detected.status
+                    if detected.installed && (detected.status == .connected || detected.status == .connecting) {
+                        await self.attachToRunningSystemExtension(initialStatus: detected.status)
+                        return
+                    }
+                }
+                do {
+                    try await self.liveEngine.start()
+                    self.isLiveEngineAvailable = true
+                    await self.pollLiveBackendSnapshotAsync(forceShareUri: true)
+                } catch {
+                    self.isLiveEngineAvailable = false
+                    self.vpnEnabled = false
+                    self.lastEngineError = error.localizedDescription
+                    self.localIdentity = Self.emptyLocalIdentity()
+                    self.peers = []
+                    self.relays = []
+                    self.logEvent(
+                        kind: .security,
+                        title: "Live Mesh engine failed to start",
+                        detail: error.localizedDescription,
+                        tone: .error
+                    )
+                }
+            }
+
+        case .systemExtension:
+            engineMode = .systemExtension
+            resetRuntimeState()
+            extensionConnectionStatus = tunnelController.currentConnectionStatus
+            backgroundExtensionStatus = extensionConnectionStatus
+            vpnEnabled = (
+                extensionConnectionStatus == .connected
+                || extensionConnectionStatus == .connecting
+                || extensionConnectionStatus == .reasserting
+            )
+            posture.interfaceName = settings.tunnel.defaultInterfaceName
+            posture.interfaceModeLabel = "\(settings.tunnel.defaultInterfaceName) (System Ext)"
+            posture.identitySeedPosture = "0700 Ext Container"
+            posture.loopGuardPosture = "Dynamic Excluded Routes"
+            posture.hubCapacitySummary = settings.hubCapacitySummary(mtuBytes: settings.tunnelMtuBytes())
+
+            enqueueOperation { [weak self] in
+                guard let self, self.engineMode == .systemExtension else { return }
+                let result = await self.tunnelController.checkOrPrepareManager()
+                switch result {
+                case .ready:
+                    self.onboarding.installStep = .completed
+                    self.onboarding.approvalStep = .completed
+                    self.onboarding.vpnProfileStep = .completed
+                    if self.extensionConnectionStatus == .connected {
+                        self.onboarding.connectStep = .completed
+                    }
+                    self.logEvent(
+                        kind: .security,
+                        title: "System Extension ready",
+                        detail: "NETunnelProviderManager profile loaded for \(self.settings.bundle.tunnelExtensionBundleIdentifier).",
+                        tone: .ok
+                    )
+                    await self.pollSystemExtensionStatusAsync(forceShareUri: true, surfaceSessionErrors: false)
+                case .needsApproval(let reason):
+                    self.lastEngineError = reason
+                    self.onboarding.statusMessage = reason
+                    self.onboarding.isSheetPresented = true
+                    self.logEvent(
+                        kind: .security,
+                        title: "System Extension approval needed",
+                        detail: reason,
+                        tone: .warn
+                    )
+                }
+            }
+        }
+    }
+
+    private func attachToRunningSystemExtension(initialStatus: NEVPNStatus) async {
+        engineMode = .systemExtension
+        resetRuntimeState()
+        extensionConnectionStatus = initialStatus
+        backgroundExtensionStatus = initialStatus
+        vpnEnabled = (initialStatus == .connected || initialStatus == .connecting || initialStatus == .reasserting)
+        posture.interfaceName = settings.tunnel.defaultInterfaceName
+        posture.interfaceModeLabel = "\(settings.tunnel.defaultInterfaceName) (System Ext)"
+        posture.identitySeedPosture = "0700 Ext Container"
+        posture.loopGuardPosture = "Dynamic Excluded Routes"
+        posture.hubCapacitySummary = settings.hubCapacitySummary(mtuBytes: settings.tunnelMtuBytes())
+        onboarding.installStep = .completed
+        onboarding.approvalStep = .completed
+        onboarding.vpnProfileStep = .completed
+        onboarding.connectStep = (initialStatus == .connected) ? .completed : .active
+        logEvent(
+            kind: .route,
+            title: "Attached to active System Extension",
+            detail: "Detected running \(settings.bundle.vpnProfileDescription) tunnel on launch — switched to System Extension mode.",
+            tone: .ok
+        )
+        await pollSystemExtensionStatusAsync(forceShareUri: true, surfaceSessionErrors: false)
+    }
+
+    private func resetRuntimeState() {
+        cancelAllReprobeTasks()
+        pollGenerationCounter &+= 1
+        heartbeatPollInFlightGeneration = nil
+        isExtensionToggleInFlight = false
+        detectedTunnelInterfaceName = nil
+        localListenAddress = ""
+        liveDiagnosticsCache = nil
+        liveShareUriCache = nil
+        lastLiveShareOptions = nil
+        localIdentity = Self.emptyLocalIdentity()
+        peers = []
+        relays = []
+        events = []
+        selectedPeerId = nil
+        selectedHopIndex = nil
+        exitNodeId = nil
+        peerSearchQuery = ""
+        newRelayAddress = ""
+        eventFilter = .all
+        importUriText = ""
+        lastImportedUriRedacted = ""
+        uptimeSeconds = 0
+        rekeySecondsRemaining = nil
+        totalRekeys = 0
+        downMbps = 0.0
+        upMbps = 0.0
+        spoofDrops = 0
+        dnsQueriesAnswered = 0
+        nonIpDropsTotal = 0
+        configuredUdpRelays = 0
+        configuredTcpRelays = 0
+        healthyRelaysCount = 0
+        relaysTotal = 0
+        underlayExcludedIps = []
+        let defaultOverlayV6Cidr = settings.defaultOverlayIpv6Cidr()
+        let defaultCgnatV4Cidr = settings.defaultCgnatIpv4Cidr()
+        posture.interfaceName = settings.tunnel.defaultInterfaceName
+        posture.overlayIpv6PrefixCidr = defaultOverlayV6Cidr
+        posture.overlaySubnet = "\(defaultOverlayV6Cidr) (ULA /128)"
+        posture.cgnatSubnet = defaultCgnatV4Cidr
+        posture.overlayIpv6ShiftReason = nil
+        posture.cgnatIpv4ShiftReason = nil
+        posture.addressSpaceProbeSource = ""
+        posture.addressSpaceConflicts = []
+        posture.dnsServersSummary = "\(settings.tunnel.dnsServerIpv6) · \(settings.tunnel.dnsServerIpv4)"
+        posture.hubCapacitySummary = settings.hubCapacitySummary(mtuBytes: settings.tunnelMtuBytes())
+    }
+
+    // MARK: - User Actions
+
+    public func toggleVpn() {
+        setVpnEnabled(!vpnEnabled)
+    }
+
+    public func setVpnEnabled(_ enabled: Bool) {
+        let previous = vpnEnabled
+        vpnEnabled = enabled
+        switch engineMode {
+        case .preview:
+            logEvent(
+                kind: .security,
+                title: enabled ? "Tunnel online" : "Tunnel offline",
+                detail: enabled
+                    ? "MeshTunnelExtension bound \(posture.interfaceName) (MTU \(posture.mtuBytes), \(posture.overlayIpv6PrefixCidr))."
+                    : "Sent RECORD_CLOSE to active peers.",
+                tone: enabled ? .ok : .warn
+            )
+
+        case .liveLocal:
+            enqueueOperation { [weak self] in
+                guard let self, self.engineMode == .liveLocal else { return }
+                do {
+                    if enabled {
+                        try await self.liveEngine.start()
+                        self.liveShareUriCache = nil
+                    } else {
+                        try await self.liveEngine.stop()
+                    }
+                    self.lastEngineError = nil
+                    await self.pollLiveBackendSnapshotAsync(forceShareUri: enabled)
+                } catch {
+                    self.vpnEnabled = previous
+                    self.lastEngineError = error.localizedDescription
+                    self.logEvent(kind: .security, title: "Engine toggle failed", detail: error.localizedDescription, tone: .error)
+                }
+            }
+
+        case .systemExtension:
+            let relayOnlyFlag = relayOnly
+            let exitId = exitNodeId
+            let splitDnsFlag = splitDnsEnabled
+            let cgnatFlag = ipv4CgnatEnabled
+            isExtensionToggleInFlight = true
+            enqueueOperation { [weak self] in
+                guard let self else { return }
+                defer { self.isExtensionToggleInFlight = false }
+                guard self.engineMode == .systemExtension else { return }
+                do {
+                    if enabled {
+                        try await self.tunnelController.startTunnel(
+                            relayOnly: relayOnlyFlag,
+                            exitNodeId: exitId,
+                            splitDns: splitDnsFlag,
+                            cgnatIpv4: cgnatFlag
+                        )
+                        self.lastEngineError = nil
+                        await self.pollSystemExtensionStatusAsync(forceShareUri: true, surfaceSessionErrors: false)
+                    } else {
+                        await self.tunnelController.stopTunnel()
+                        self.lastEngineError = nil
+                    }
+                } catch {
+                    self.vpnEnabled = previous
+                    self.lastEngineError = error.localizedDescription
+                    self.logEvent(kind: .security, title: "System Extension error", detail: error.localizedDescription, tone: .error)
+                }
+            }
+        }
+    }
+
+    public func toggleRelayOnly() {
+        setRelayOnly(!relayOnly)
+    }
+
+    public func setRelayOnly(_ enabled: Bool) {
+        let previous = relayOnly
+        relayOnly = enabled
+        switch engineMode {
+        case .preview:
+            if enabled {
+                PreviewScenarioEngine.applyRelayOnlyEnabled(to: &peers)
+                logEvent(
+                    kind: .security,
+                    title: "Relay-only mode enabled",
+                    detail: "studio-mac.mesh moved to relay-fra; local IP hidden.",
+                    tone: .primary
+                )
+            } else {
+                applyScenario(scenario, silent: true)
+                logEvent(
+                    kind: .route,
+                    title: "Direct UDP re-enabled",
+                    detail: "Resuming direct path probing where lower cost.",
+                    tone: .ok
+                )
+            }
+
+        case .liveLocal:
+            enqueueLiveMutation(
+                op: "setRelayOnly",
+                refreshShareUri: true,
+                rollback: { [weak self] in self?.relayOnly = previous }
+            ) { engine in
+                try await engine.setRelayOnly(enabled)
+            }
+
+        case .systemExtension:
+            enqueueExtensionMutation(
+                op: "setRelayOnly",
+                refreshShareUri: true,
+                rollback: { [weak self] in self?.relayOnly = previous }
+            ) { controller in
+                try await controller.setRelayOnly(enabled)
+            }
+        }
+    }
+
+    public func setExitNode(_ peerId: String?) {
+        let previous = exitNodeId
+        let normalized = (peerId?.isEmpty == true) ? nil : peerId
+        exitNodeId = normalized
+        switch engineMode {
+        case .preview:
+            if let id = normalized {
+                let name = resolvePeer(id)?.name ?? "\(id).mesh"
+                logEvent(
+                    kind: .route,
+                    title: "Exit node: \(name)",
+                    detail: "Full tunnel (0/0, ::/0) with dynamic excluded underlay routes.",
+                    tone: .primary
+                )
+            } else {
+                logEvent(
+                    kind: .route,
+                    title: "Exit node disabled",
+                    detail: "Returned to mesh-only overlay (\(posture.overlayIpv6PrefixCidr)).",
+                    tone: .ok
+                )
+            }
+
+        case .liveLocal:
+            let target = normalized.map { resolvePeer($0)?.nodeIdHex ?? $0 }
+            enqueueLiveMutation(
+                op: "setExitNode",
+                rollback: { [weak self] in self?.exitNodeId = previous }
+            ) { engine in
+                try await engine.setExitNode(target)
+            }
+
+        case .systemExtension:
+            let target = normalized.map { resolvePeer($0)?.nodeIdHex ?? $0 }
+            enqueueExtensionMutation(
+                op: "setExitNode",
+                rollback: { [weak self] in self?.exitNodeId = previous }
+            ) { controller in
+                try await controller.setExitNode(target)
+            }
+        }
+    }
+
+    public func setSplitDnsEnabled(_ enabled: Bool) {
+        let previous = splitDnsEnabled
+        splitDnsEnabled = enabled
+        switch engineMode {
+        case .preview:
+            logEvent(
+                kind: .route,
+                title: "Split DNS \(enabled ? "enabled" : "disabled")",
+                detail: enabled ? "Intercepting *.mesh queries on local resolver." : "Split DNS match domain paused.",
+                tone: .primary
+            )
+
+        case .liveLocal:
+            enqueueLiveMutation(
+                op: "setSplitDns",
+                rollback: { [weak self] in self?.splitDnsEnabled = previous }
+            ) { engine in
+                try await engine.setSplitDns(enabled)
+            }
+
+        case .systemExtension:
+            enqueueExtensionMutation(
+                op: "setSplitDns",
+                rollback: { [weak self] in self?.splitDnsEnabled = previous }
+            ) { controller in
+                try await controller.setSplitDns(enabled)
+            }
+        }
+    }
+
+    public func setIpv4CgnatEnabled(_ enabled: Bool) {
+        let previous = ipv4CgnatEnabled
+        ipv4CgnatEnabled = enabled
+        switch engineMode {
+        case .preview:
+            posture.dnsServersSummary = enabled
+                ? "\(settings.tunnel.dnsServerIpv6) · \(settings.tunnel.dnsServerIpv4)"
+                : settings.tunnel.dnsServerIpv6
+            logEvent(
+                kind: .route,
+                title: "IPv4 overlay map \(enabled ? "enabled" : "disabled")",
+                detail: enabled
+                    ? "Mapping peers deterministically into \(posture.cgnatSubnet)."
+                    : "Overlay restricted to IPv6 \(posture.overlayIpv6PrefixCidr).",
+                tone: .primary
+            )
+
+        case .liveLocal:
+            enqueueLiveMutation(
+                op: "setCgnatIpv4",
+                rollback: { [weak self] in self?.ipv4CgnatEnabled = previous }
+            ) { engine in
+                try await engine.setCgnatIpv4(enabled)
+            }
+
+        case .systemExtension:
+            enqueueExtensionMutation(
+                op: "setCgnatIpv4",
+                rollback: { [weak self] in self?.ipv4CgnatEnabled = previous }
+            ) { controller in
+                try await controller.setCgnatIpv4(enabled)
+            }
+        }
+    }
+
+    public func applyScenario(_ nextScenario: DemoScenario, silent: Bool = false) {
+        if engineMode != .preview {
+            setEngineMode(.preview)
+        }
+        scenario = nextScenario
+        vpnEnabled = true
+        selectedHopIndex = nil
+
+        if let notice = PreviewScenarioEngine.applyScenario(
+            nextScenario,
+            peers: &peers,
+            relays: &relays,
+            relayOnly: &relayOnly,
+            selectedPeerId: &selectedPeerId
+        ), !silent {
+            logEvent(kind: notice.kind, title: notice.title, detail: notice.detail, tone: notice.tone)
+        }
+        syncDerivedPreviewCounts()
+    }
+
+    public func toggleLiveStream() {
+        isLiveStreamEnabled.toggle()
+    }
+
+    public func selectPeer(_ peerId: String) {
+        selectedPeerId = peerId
+        selectedHopIndex = nil
+        selectedTab = .peers
+    }
+
+    public func selectHop(_ index: Int?) {
+        selectedHopIndex = (index != nil && selectedHopIndex == index) ? nil : index
+    }
+
+    // MARK: - Peer Actions (Reprobe, Ping, Rename, Remove, Exit Permission)
+
+    public func forceReprobe(peerId: String) {
+        guard let idx = peerIndex(for: peerId) else { return }
+        let peer = peers[idx]
+
+        switch engineMode {
+        case .preview:
+            logEvent(
+                kind: .route,
+                title: "Manual PATH_CHALLENGE → \(peer.name)",
+                detail: "Probing direct UDP + all active relay circuits.",
+                tone: .primary
+            )
+            if peer.status == .offline {
+                peers[idx].status = .reconnecting
+                peers[idx].transport = "Reconnecting…"
+                reprobeTasks[peer.id]?.cancel()
+                let delayNs = settings.telemetry.simulatedReprobeDelayNanoseconds
+                let targetId = peer.id
+                reprobeTasks[targetId] = Task { [weak self] in
+                    defer {
+                        self?.reprobeTasks.removeValue(forKey: targetId)
+                    }
+                    try? await Task.sleep(nanoseconds: delayNs)
+                    guard !Task.isCancelled, let self, self.engineMode == .preview else { return }
+                    guard let liveIdx = self.peers.firstIndex(where: { $0.id == targetId }) else { return }
+                    PreviewScenarioEngine.bringPeerOnlineAfterReprobe(&self.peers[liveIdx])
+                    self.logEvent(
+                        kind: .route,
+                        title: "\(self.peers[liveIdx].name) online",
+                        detail: "Connected via relay-eu (44 ms).",
+                        tone: .ok
+                    )
+                }
+            }
+
+        case .liveLocal:
+            enqueueLiveMutation(op: "reprobePeer") { engine in
+                try await engine.reprobePeer(peerNodeIdHex: peer.nodeIdHex)
+            }
+
+        case .systemExtension:
+            enqueueExtensionMutation(op: "reprobePeer") { controller in
+                try await controller.reprobePeer(peerId: peer.nodeIdHex)
+            }
+        }
+    }
+
+    public func pingPeer(peerId: String) {
+        guard let idx = peerIndex(for: peerId) else { return }
+        let peer = peers[idx]
+
+        switch engineMode {
+        case .preview:
+            guard peer.isOnline else {
+                lastEngineError = "Cannot ping offline peer \(peer.name)."
+                return
+            }
+            let rtt = UInt64(max(1.0, (peer.rttMs ?? 12.0).rounded()))
+            peers[idx].lastPingRttMs = rtt
+            logEvent(
+                kind: .route,
+                title: "Ping \(peer.name): \(rtt) ms",
+                detail: "Simulated authenticated diagnostic ping/pong succeeded.",
+                tone: .ok
+            )
+
+        case .liveLocal:
+            enqueueLiveMutation(op: "pingPeer") { engine in
+                try await engine.pingPeer(peerNodeIdHex: peer.nodeIdHex)
+            }
+
+        case .systemExtension:
+            enqueueExtensionMutation(op: "pingPeer") { controller in
+                try await controller.pingPeer(peerId: peer.nodeIdHex)
+            }
+        }
+    }
+
+    public func renamePeer(peerId: String, newName: String) {
+        guard let idx = peerIndex(for: peerId) else { return }
+        let peer = peers[idx]
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = trimmed.lowercased().hasSuffix(".mesh")
+            ? String(trimmed.dropLast(5))
+            : trimmed
+        guard let sanitized = VpnFFIBridge.sanitizeNodeName(stripped, maxLength: settings.maxNodeNameLength()),
+              !sanitized.isEmpty else {
+            lastEngineError = "Invalid peer name. Enter a short hostname label (letters, digits, hyphens, underscores)."
+            return
+        }
+
+        switch engineMode {
+        case .preview:
+            let oldName = peer.name
+            peers[idx].slug = sanitized
+            peers[idx].name = "\(sanitized).mesh"
+            logEvent(
+                kind: .route,
+                title: "Renamed peer \(oldName) → \(peers[idx].name)",
+                detail: "Peer identity \(peer.shortId) preserved.",
+                tone: .ok
+            )
+
+        case .liveLocal:
+            enqueueLiveMutation(op: "renamePeer") { engine in
+                try await engine.renamePeer(peerNodeIdHex: peer.nodeIdHex, newName: sanitized)
+            }
+
+        case .systemExtension:
+            enqueueExtensionMutation(op: "renamePeer") { controller in
+                try await controller.renamePeer(peerId: peer.nodeIdHex, newName: sanitized)
+            }
+        }
+    }
+
+    public func removePeer(peerId: String) {
+        guard let idx = peerIndex(for: peerId) else { return }
+        let peer = peers[idx]
+
+        switch engineMode {
+        case .preview:
+            peers.remove(at: idx)
+            if exitNodeId == peer.id || exitNodeId == peer.nodeIdHex {
+                exitNodeId = nil
+            }
+            if selectedPeerId == peer.id {
+                selectedPeerId = peers.first?.id
+            }
+            syncDerivedPreviewCounts()
+            logEvent(
+                kind: .security,
+                title: "Unpaired \(peer.name)",
+                detail: "Removed peer contact while preserving anti-replay floor.",
+                tone: .warn
+            )
+
+        case .liveLocal:
+            enqueueLiveMutation(op: "removePeer") { engine in
+                try await engine.removePeer(peerNodeIdHex: peer.nodeIdHex)
+            }
+
+        case .systemExtension:
+            enqueueExtensionMutation(op: "removePeer") { controller in
+                try await controller.removePeer(peerId: peer.nodeIdHex)
+            }
+        }
+    }
+
+    public func togglePeerExitPermission(peerId: String) {
+        guard let idx = peerIndex(for: peerId) else { return }
+        let previousAllowed = peers[idx].canExit
+        let previousExitNode = exitNodeId
+        let nextAllowed = !previousAllowed
+        peers[idx].canExit = nextAllowed
+        let peer = peers[idx]
+        let clearingActiveExit = !nextAllowed && (exitNodeId == peer.id || exitNodeId == peer.nodeIdHex)
+        if clearingActiveExit {
+            exitNodeId = nil
+        }
+
+        switch engineMode {
+        case .preview:
+            if clearingActiveExit {
+                logEvent(
+                    kind: .route,
+                    title: "Exit node disabled",
+                    detail: "Returned to mesh-only overlay (\(posture.overlayIpv6PrefixCidr)).",
+                    tone: .ok
+                )
+            }
+            logEvent(
+                kind: .security,
+                title: "Exit-node permission \(nextAllowed ? "granted" : "revoked") (\(peer.name))",
+                detail: nextAllowed
+                    ? "L3 filter permits non-overlay src_ip when selected as exit node."
+                    : "L3 filter enforces strict src_ip == peer overlay_ipv6().",
+                tone: .primary
+            )
+
+        case .liveLocal:
+            enqueueLiveMutation(
+                op: "setPeerExitAllowed",
+                rollback: { [weak self] in
+                    guard let self else { return }
+                    if let rollbackIdx = self.peerIndex(for: peer.id) {
+                        self.peers[rollbackIdx].canExit = previousAllowed
+                    }
+                    self.exitNodeId = previousExitNode
+                }
+            ) { engine in
+                try await engine.setPeerExitAllowed(peerNodeIdHex: peer.nodeIdHex, allowed: nextAllowed)
+            }
+
+        case .systemExtension:
+            enqueueExtensionMutation(
+                op: "setPeerExitAllowed",
+                rollback: { [weak self] in
+                    guard let self else { return }
+                    if let rollbackIdx = self.peerIndex(for: peer.id) {
+                        self.peers[rollbackIdx].canExit = previousAllowed
+                    }
+                    self.exitNodeId = previousExitNode
+                }
+            ) { controller in
+                try await controller.setPeerExitAllowed(peerId: peer.nodeIdHex, allowed: nextAllowed)
+            }
+        }
+    }
+
+    // MARK: - Relay Actions
+
+    public func addRelay(address: String? = nil, proto: RelayProtocol? = nil) {
+        let addr = (address ?? newRelayAddress).trimmingCharacters(in: .whitespacesAndNewlines)
+        let selectedProto = proto ?? newRelayProtocol
+        let fromInputField = (address == nil)
+        guard !addr.isEmpty else { return }
+
+        switch engineMode {
+        case .preview:
+            if fromInputField { newRelayAddress = "" }
+            let item = RelayItem(
+                address: addr,
+                proto: selectedProto,
+                scope: "Operator · DNS Pool",
+                resolvedIps: "resolving…",
+                rttText: "Probing…",
+                lossText: "0.0%",
+                health: .healthy,
+                isPeerScoped: false
+            )
+            relays.insert(item, at: 0)
+            syncDerivedPreviewCounts()
+            logEvent(
+                kind: .route,
+                title: "Added \(selectedProto.rawValue) relay \(addr)",
+                detail: "Started HELLO/CHALLENGE probe and \(settings.telemetry.dnsRefreshIntervalSeconds) s DNS watcher.",
+                tone: .ok
+            )
+
+        case .liveLocal:
+            enqueueLiveMutation(
+                op: "addRelay",
+                onSuccess: { [weak self] in
+                    if fromInputField { self?.newRelayAddress = "" }
+                }
+            ) { engine in
+                try await engine.addRelay(address: addr, proto: selectedProto)
+            }
+
+        case .systemExtension:
+            enqueueExtensionMutation(
+                op: "addRelay",
+                onSuccess: { [weak self] in
+                    if fromInputField { self?.newRelayAddress = "" }
+                }
+            ) { controller in
+                try await controller.addRelay(address: addr, proto: selectedProto)
+            }
+        }
+    }
+
+    public func removeRelay(id: String) {
+        guard let idx = relays.firstIndex(where: { $0.id == id }) else { return }
+        let removed = relays[idx]
+
+        switch engineMode {
+        case .preview:
+            relays.remove(at: idx)
+            syncDerivedPreviewCounts()
+            logEvent(
+                kind: .route,
+                title: "Removed relay \(removed.address)",
+                detail: "Retired circuit and cleaned up connector.",
+                tone: .warn
+            )
+
+        case .liveLocal:
+            enqueueLiveMutation(op: "removeRelay") { engine in
+                try await engine.removeRelay(address: removed.address, proto: removed.proto)
+            }
+
+        case .systemExtension:
+            enqueueExtensionMutation(op: "removeRelay") { controller in
+                try await controller.removeRelay(address: removed.address, proto: removed.proto)
+            }
+        }
+    }
+
+    public func restoreDefaultRelays() {
+        switch engineMode {
+        case .preview:
+            let defaults = PreviewScenarioEngine.defaultRelays()
+            var restored = 0
+            for item in defaults {
+                let exists = relays.contains(where: {
+                    $0.proto == item.proto
+                        && $0.address.caseInsensitiveCompare(item.address) == .orderedSame
+                })
+                if !exists {
+                    relays.append(item)
+                    restored += 1
+                }
+            }
+            syncDerivedPreviewCounts()
+            logEvent(
+                kind: .route,
+                title: "Restored default relays",
+                detail: restored > 0
+                    ? "Restored \(restored) default operator relay(s)."
+                    : "All default operator relays are already configured.",
+                tone: .ok
+            )
+
+        case .liveLocal:
+            enqueueLiveMutation(op: "restoreDefaultRelays") { engine in
+                try await engine.restoreDefaultRelays()
+            }
+
+        case .systemExtension:
+            enqueueExtensionMutation(op: "restoreDefaultRelays") { controller in
+                try await controller.restoreDefaultRelays()
+            }
+        }
+    }
+
+    // MARK: - Pairing Import
+
+    @discardableResult
+    public func importPeerFromCurrentUri() -> Bool {
+        let current = importUriText
+        return importPeer(uri: current, clearInputOnSuccess: engineMode != .preview)
+    }
+
+    @discardableResult
+    public func importPeer(uri rawUri: String, clearInputOnSuccess: Bool = false) -> Bool {
+        let parsed = UriParser.parse(rawUri, useFfiPreview: engineMode != .preview, settings: settings)
+        guard parsed.isValid else {
+            lastEngineError = parsed.errorMessage ?? "Invalid pairing URI."
+            return false
+        }
+        lastImportedUriRedacted = parsed.redactedUri
+        let trimmed = rawUri.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch engineMode {
+        case .preview:
+            let id = parsed.peerId
+            if !peers.contains(where: { $0.id == id }) {
+                let newPeer = PreviewScenarioEngine.makeImportedPeer(
+                    parsed: parsed,
+                    relayOnly: relayOnly,
+                    settings: settings
+                )
+                peers.insert(newPeer, at: 0)
+            }
+            selectedPeerId = id
+            selectedTab = .peers
+            syncDerivedPreviewCounts()
+            logEvent(
+                kind: .security,
+                title: "Paired \(parsed.peerName)",
+                detail: "Verified ML-DSA-65 identity; assigned /128 route in \(posture.overlayIpv6PrefixCidr) (\(parsed.redactedUri)).",
+                tone: .ok
+            )
+            return true
+
+        case .liveLocal:
+            enqueueOperation { [weak self] in
+                guard let self, self.engineMode == .liveLocal else { return }
+                do {
+                    try await self.liveEngine.pairUri(trimmed)
+                    self.lastEngineError = nil
+                    if clearInputOnSuccess {
+                        self.importUriText = ""
+                    }
+                    await self.pollLiveBackendSnapshotAsync(forceShareUri: false)
+                    self.selectImportedPeer(parsed)
+                    self.selectedTab = .peers
+                } catch {
+                    self.lastEngineError = error.localizedDescription
+                    self.logEvent(
+                        kind: .security,
+                        title: "Pairing failed",
+                        detail: "\(error.localizedDescription) (\(parsed.redactedUri))",
+                        tone: .error
+                    )
+                }
+            }
+            return true
+
+        case .systemExtension:
+            enqueueOperation { [weak self] in
+                guard let self, self.engineMode == .systemExtension else { return }
+                do {
+                    try await self.tunnelController.pairUri(trimmed)
+                    self.lastEngineError = nil
+                    if clearInputOnSuccess {
+                        self.importUriText = ""
+                    }
+                    await self.pollSystemExtensionStatusAsync(forceShareUri: false, surfaceSessionErrors: true)
+                    self.selectImportedPeer(parsed)
+                    self.selectedTab = .peers
+                } catch {
+                    self.lastEngineError = error.localizedDescription
+                    self.logEvent(
+                        kind: .security,
+                        title: "Pairing failed",
+                        detail: "\(error.localizedDescription) (\(parsed.redactedUri))",
+                        tone: .error
+                    )
+                }
+            }
+            return true
+        }
+    }
+
+    private func selectImportedPeer(_ parsed: ParsedPairingUri) {
+        if let short = parsed.shortId,
+           let match = peers.first(where: { $0.shortId == short }) {
+            selectedPeerId = match.id
+        } else if !parsed.peerId.isEmpty,
+                  let match = peers.first(where: { $0.id == parsed.peerId || $0.slug == parsed.peerId }) {
+            selectedPeerId = match.id
+        }
+    }
+
+    // MARK: - Onboarding, Wake & Logging
+
+    public func presentOnboarding(_ show: Bool) {
+        onboarding.isSheetPresented = show
+    }
+
+    public func requestSystemExtensionApproval() {
+        guard !onboarding.isApprovalRequestInFlight else { return }
+        onboarding.isApprovalRequestInFlight = true
+        onboarding.installStep = .active
+        onboarding.approvalStep = .active
+        onboarding.vpnProfileStep = .pending
+        onboarding.connectStep = .pending
+        onboarding.statusMessage = "Submitting System Extension activation request…"
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.onboarding.isApprovalRequestInFlight = false }
+
+            let result = await self.tunnelController.activateSystemExtension { [weak self] prompt in
+                guard let self else { return }
+                self.onboarding.installStep = .completed
+                self.onboarding.approvalStep = .active
+                self.onboarding.statusMessage = prompt
+                self.logEvent(
+                    kind: .security,
+                    title: "Awaiting macOS Network Extension approval",
+                    detail: prompt,
+                    tone: .warn
+                )
+            }
+
+            switch result {
+            case .ready:
+                self.onboarding.installStep = .completed
+                self.onboarding.approvalStep = .completed
+                self.onboarding.vpnProfileStep = .active
+                self.onboarding.statusMessage = "System Extension approved — configuring VPN profile & host routes…"
+
+                let managerResult = await self.tunnelController.checkOrPrepareManager()
+                switch managerResult {
+                case .ready:
+                    self.onboarding.vpnProfileStep = .completed
+                    self.onboarding.connectStep = .active
+                    self.onboarding.statusMessage = "VPN profile ready — connecting tunnel (auto conflict-free routes)…"
+                    self.lastEngineError = nil
+
+                    let desiredRelayOnly = self.relayOnly
+                    let desiredExitId = self.exitNodeId
+                    let desiredSplitDns = self.splitDnsEnabled
+                    let desiredCgnat = self.ipv4CgnatEnabled
+
+                    if self.engineMode != .systemExtension {
+                        if self.engineMode == .liveLocal {
+                            try? await self.liveEngine.stop()
+                        }
+                        self.engineMode = .systemExtension
+                        self.resetRuntimeState()
+                        self.relayOnly = desiredRelayOnly
+                        self.splitDnsEnabled = desiredSplitDns
+                        self.ipv4CgnatEnabled = desiredCgnat
+                        self.posture.interfaceName = self.settings.tunnel.defaultInterfaceName
+                        self.posture.interfaceModeLabel = "\(self.settings.tunnel.defaultInterfaceName) (System Ext)"
+                        self.posture.identitySeedPosture = "0700 Ext Container"
+                        self.posture.loopGuardPosture = "Dynamic Excluded Routes"
+                        self.posture.hubCapacitySummary = self.settings.hubCapacitySummary(mtuBytes: self.settings.tunnelMtuBytes())
+                    }
+
+                    self.logEvent(
+                        kind: .security,
+                        title: "MeshTunnelExtension approved",
+                        detail: "System Extension active and VPN profile installed — starting tunnel automatically.",
+                        tone: .ok
+                    )
+
+                    self.isExtensionToggleInFlight = true
+                    do {
+                        try await self.tunnelController.startTunnel(
+                            relayOnly: desiredRelayOnly,
+                            exitNodeId: desiredExitId,
+                            splitDns: desiredSplitDns,
+                            cgnatIpv4: desiredCgnat
+                        )
+                        self.isExtensionToggleInFlight = false
+                        self.vpnEnabled = true
+                        if self.extensionConnectionStatus == .connected
+                            || self.tunnelController.currentConnectionStatus == .connected {
+                            await self.pollSystemExtensionStatusAsync(forceShareUri: true, surfaceSessionErrors: false)
+                            self.onboarding.connectStep = .completed
+                            self.onboarding.statusMessage = "Connected ✓ — \(self.posture.interfaceName) active with conflict-free routes."
+                            self.scheduleOnboardingDismissAfterConnect()
+                        } else {
+                            self.onboarding.statusMessage = "Starting tunnel (\(self.posture.interfaceName) · auto conflict-free routes)…"
+                        }
+                    } catch {
+                        self.isExtensionToggleInFlight = false
+                        self.onboarding.connectStep = .failed
+                        self.onboarding.statusMessage = "VPN profile ready, but tunnel start failed: \(error.localizedDescription)"
+                        self.lastEngineError = error.localizedDescription
+                        self.logEvent(
+                            kind: .security,
+                            title: "Automatic tunnel start failed",
+                            detail: error.localizedDescription,
+                            tone: .error
+                        )
+                    }
+
+                case .needsApproval(let reason):
+                    self.onboarding.vpnProfileStep = .failed
+                    self.onboarding.statusMessage = reason
+                    self.lastEngineError = reason
+                    self.logEvent(
+                        kind: .security,
+                        title: "VPN profile setup incomplete",
+                        detail: reason,
+                        tone: .warn
+                    )
+                }
+
+            case .needsApproval(let reason):
+                self.onboarding.approvalStep = .failed
+                self.onboarding.statusMessage = reason
+                self.logEvent(
+                    kind: .security,
+                    title: "System Extension approval needed",
+                    detail: reason,
+                    tone: .warn
+                )
+            }
+        }
+    }
+
+    private func scheduleOnboardingDismissAfterConnect() {
+        let delayNs = settings.telemetry.onboardingDismissDelayNanoseconds
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            if self?.onboarding.isConnected == true {
+                self?.onboarding.isSheetPresented = false
+            }
+        }
+    }
+
+    public func simulateExtensionApproval() {
+        guard engineMode == .preview else { return }
+        onboarding.installStep = .completed
+        onboarding.approvalStep = .completed
+        onboarding.vpnProfileStep = .completed
+        onboarding.connectStep = .completed
+        onboarding.statusMessage = "Connected ✓ — System Extension active and VPN profile installed (Demo)."
+        logEvent(
+            kind: .security,
+            title: "MeshTunnelExtension approved",
+            detail: "Simulated approval and tunnel connection completed in Demo Scenarios mode.",
+            tone: .ok
+        )
+        let delayNs = settings.telemetry.onboardingDismissDelayNanoseconds
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            self?.onboarding.isSheetPresented = false
+        }
+    }
+
+    public func handleSystemWake() {
+        switch engineMode {
+        case .preview:
+            applyScenario(.wake)
+        case .liveLocal:
+            enqueueLiveMutation(op: "notifyWake") { engine in
+                try await engine.notifyWake()
+            }
+        case .systemExtension:
+            enqueueExtensionMutation(op: "notifyWake") { controller in
+                try await controller.notifyWake()
+            }
+        }
+    }
+
+    private func handleExtensionStatusChange(_ status: NEVPNStatus) {
+        extensionConnectionStatus = status
+        backgroundExtensionStatus = status
+        guard engineMode == .systemExtension else { return }
+        switch status {
+        case .connected:
+            vpnEnabled = true
+            let wasOnboardingConnecting = onboarding.connectStep == .active
+            enqueueOperation { [weak self] in
+                guard let self else { return }
+                await self.pollSystemExtensionStatusAsync(forceShareUri: true, surfaceSessionErrors: false)
+                if wasOnboardingConnecting || self.onboarding.connectStep == .active {
+                    self.onboarding.connectStep = .completed
+                    self.onboarding.statusMessage = "Connected ✓ — \(self.posture.interfaceName) active with conflict-free routes."
+                    self.scheduleOnboardingDismissAfterConnect()
+                }
+            }
+        case .connecting, .reasserting:
+            vpnEnabled = true
+        case .disconnected, .disconnecting, .invalid:
+            vpnEnabled = false
+            detectedTunnelInterfaceName = nil
+            posture.interfaceName = settings.tunnel.defaultInterfaceName
+            posture.interfaceModeLabel = "\(settings.tunnel.defaultInterfaceName) (System Ext)"
+        @unknown default:
+            break
+        }
+    }
+
+    public func logEvent(kind: EventKind, title: String, detail: String, tone: SemanticTone = .primary) {
+        let entry = MeshLogEvent(
+            timestamp: Self.currentTimestampString(),
+            kind: kind,
+            tone: tone,
+            title: title,
+            detail: detail.isEmpty ? title : detail
+        )
+        events.insert(entry, at: 0)
+        let cap = settings.maxEventCount()
+        if events.count > cap {
+            events.removeLast(events.count - cap)
+        }
+    }
+
+    // MARK: - Static URI Helpers (Backward-Compatible Forwarding)
+
+    public nonisolated static func redactUriSecrets(_ raw: String) -> String {
+        UriParser.redactUriSecrets(raw)
+    }
+
+    public nonisolated static func parsePairingUri(_ raw: String) -> ParsedPairingUri {
+        UriParser.parsePairingUri(raw)
+    }
+
+    // MARK: - Polling & Async Operation Queue
+
+    public func pollLiveBackendSnapshot() {
+        guard heartbeatPollInFlightGeneration == nil else { return }
+        let generation = pollGenerationCounter
+        heartbeatPollInFlightGeneration = generation
+        enqueueOperation { [weak self] in
+            defer {
+                if let self, self.heartbeatPollInFlightGeneration == generation {
+                    self.heartbeatPollInFlightGeneration = nil
+                }
+            }
+            await self?.pollLiveBackendSnapshotAsync(forceShareUri: false)
+        }
+    }
+
+    public func pollLiveBackendSnapshotAsync(forceShareUri: Bool = false) async {
+        guard engineMode == .liveLocal else { return }
+        let needsShare = forceShareUri || liveShareUriCache == nil || lastLiveShareOptions != shareOptions
+        let requestedOptions = shareOptions
+        do {
+            let bundle = try await liveEngine.fetchPollBundle(
+                shareOptions: requestedOptions,
+                includeShareUri: needsShare
+            )
+            guard engineMode == .liveLocal else { return }
+            if let share = bundle.shareUri {
+                liveShareUriCache = share
+                lastLiveShareOptions = requestedOptions
+            }
+            if let diag = bundle.diagnosticsText {
+                liveDiagnosticsCache = diag
+            }
+            let snapshot = try VpnSnapshotDecoder.decode(bundle.snapshotJson)
+            applyLiveSnapshot(snapshot)
+        } catch {
+            if engineMode == .liveLocal {
+                lastEngineError = error.localizedDescription
+            }
+        }
+    }
+
+    public func pollSystemExtensionStatus() {
+        guard heartbeatPollInFlightGeneration == nil else { return }
+        let generation = pollGenerationCounter
+        heartbeatPollInFlightGeneration = generation
+        enqueueOperation { [weak self] in
+            defer {
+                if let self, self.heartbeatPollInFlightGeneration == generation {
+                    self.heartbeatPollInFlightGeneration = nil
+                }
+            }
+            await self?.pollSystemExtensionStatusAsync(forceShareUri: false, surfaceSessionErrors: false)
+        }
+    }
+
+    public func pollSystemExtensionStatusAsync(
+        forceShareUri: Bool = false,
+        surfaceSessionErrors: Bool = false
+    ) async {
+        guard engineMode == .systemExtension else { return }
+        let needsShare = forceShareUri || liveShareUriCache == nil || lastLiveShareOptions != shareOptions
+        let requestedOptions = shareOptions
+        do {
+            let snapshotJson = try await tunnelController.requestSnapshotJson()
+            guard engineMode == .systemExtension else { return }
+            let snapshot = try VpnSnapshotDecoder.decode(snapshotJson)
+            if needsShare, let uri = try? await tunnelController.requestShareUri(options: requestedOptions) {
+                guard engineMode == .systemExtension else { return }
+                liveShareUriCache = uri
+                lastLiveShareOptions = requestedOptions
+            }
+            if let diag = try? await tunnelController.requestDiagnosticsText() {
+                guard engineMode == .systemExtension else { return }
+                liveDiagnosticsCache = diag
+            }
+            if detectedTunnelInterfaceName == nil || forceShareUri {
+                if let info = try? await tunnelController.requestTunnelInfo() {
+                    guard engineMode == .systemExtension else { return }
+                    if let iface = info.interfaceName, !iface.isEmpty {
+                        detectedTunnelInterfaceName = iface
+                    }
+                }
+            }
+            guard engineMode == .systemExtension else { return }
+            applyLiveSnapshot(snapshot)
+        } catch {
+            if surfaceSessionErrors && engineMode == .systemExtension {
+                lastEngineError = error.localizedDescription
+            }
+        }
+    }
+
+    private func refreshShareUriAsync() async {
+        let requestedOptions = shareOptions
+        switch engineMode {
+        case .liveLocal:
+            if let uri = try? await liveEngine.shareUri(options: requestedOptions), engineMode == .liveLocal {
+                liveShareUriCache = uri
+                lastLiveShareOptions = requestedOptions
+                localIdentity.defaultShareUri = uri
+            }
+        case .systemExtension:
+            do {
+                let uri = try await tunnelController.requestShareUri(options: requestedOptions)
+                guard engineMode == .systemExtension else { return }
+                liveShareUriCache = uri
+                lastLiveShareOptions = requestedOptions
+                localIdentity.defaultShareUri = uri
+            } catch {
+                if engineMode == .systemExtension {
+                    lastEngineError = error.localizedDescription
+                }
+            }
+        case .preview:
+            break
+        }
+    }
+
+    private func applyLiveSnapshot(_ snap: VpnCoreSnapshot) {
+        let mapped = SnapshotMapper.map(snap, defaultShareUri: liveShareUriCache ?? "")
+        let extensionTransitioning = engineMode == .systemExtension && (
+            isExtensionToggleInFlight
+            || extensionConnectionStatus == .connecting
+            || extensionConnectionStatus == .disconnecting
+            || extensionConnectionStatus == .reasserting
+        )
+        if !extensionTransitioning {
+            vpnEnabled = mapped.running
+        }
+        relayOnly = mapped.relayOnly
+        splitDnsEnabled = mapped.splitDnsEnabled
+        ipv4CgnatEnabled = mapped.cgnatIpv4Enabled
+        uptimeSeconds = mapped.uptimeSeconds
+        rekeySecondsRemaining = mapped.rekeySecondsRemaining
+        totalRekeys = mapped.totalRekeys
+        dnsRefreshSecondsRemaining = mapped.dnsRefreshSecondsRemaining
+        downMbps = mapped.downMbps
+        upMbps = mapped.upMbps
+        spoofDrops = mapped.spoofDrops
+        dnsQueriesAnswered = mapped.dnsQueriesAnswered
+        nonIpDropsTotal = mapped.nonIpDropsTotal
+        configuredUdpRelays = mapped.configuredUdpRelays
+        configuredTcpRelays = mapped.configuredTcpRelays
+        healthyRelaysCount = mapped.healthyRelaysCount
+        relaysTotal = mapped.relaysTotal
+        underlayExcludedIps = mapped.underlayExcludedIps
+        localListenAddress = mapped.localListenAddress
+
+        posture.mtuBytes = mapped.mtuBytes
+        posture.hubCapacitySummary = settings.hubCapacitySummary(mtuBytes: mapped.mtuBytes)
+        posture.overlaySubnet = mapped.overlaySubnet
+        posture.cgnatSubnet = mapped.cgnatSubnet
+        posture.overlayIpv6PrefixCidr = mapped.overlayIpv6PrefixCidr
+        posture.overlayIpv6ShiftReason = mapped.overlayIpv6ShiftReason
+        posture.cgnatIpv4ShiftReason = mapped.cgnatIpv4ShiftReason
+        posture.addressSpaceProbeSource = mapped.addressSpaceProbeSource
+        posture.addressSpaceConflicts = mapped.addressSpaceConflicts
+        posture.dnsServersSummary = mapped.dnsServersSummary
+        if engineMode == .liveLocal {
+            posture.interfaceName = settings.tunnel.defaultInterfaceName
+            if let summary = localListenSummary {
+                posture.interfaceModeLabel = "In-Process · \(summary)"
+                posture.loopGuardPosture = "In-Process UDP Socket (\(localListenAddress))"
+            } else {
+                posture.interfaceModeLabel = "In-Process (ncmesh-vpn-core)"
+                posture.loopGuardPosture = "In-Process UDP Socket"
+            }
+            posture.identitySeedPosture = "0600 State Dir"
+        } else if engineMode == .systemExtension {
+            let resolvedInterface = detectedTunnelInterfaceName ?? settings.tunnel.defaultInterfaceName
+            posture.interfaceName = resolvedInterface
+            posture.interfaceModeLabel = "\(resolvedInterface) (System Ext)"
+            posture.identitySeedPosture = "0700 Ext Container"
+            let count = mapped.underlayExcludedIps.count
+            posture.loopGuardPosture = count > 0
+                ? "Dynamic Excluded Routes (\(count) underlay IPs)"
+                : "Dynamic Excluded Routes"
+        }
+
+        localIdentity = mapped.localIdentity
+        capacity = mapped.capacity
+        peers = mapped.peers
+        exitNodeId = mapped.exitNodeId
+        relays = mapped.relays
+        events = mapped.events
+
+        if let current = selectedPeerId, !peers.contains(where: { $0.id == current }) {
+            selectedPeerId = peers.first?.id
+        } else if selectedPeerId == nil {
+            selectedPeerId = peers.first?.id
+        }
+    }
+
+    // MARK: - Private Operation Helpers
+
+    @discardableResult
+    private func enqueueOperation(_ work: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let previous = operationChain
+        let next = Task { @MainActor in
+            await previous?.value
+            await work()
+        }
+        operationChain = next
+        return next
+    }
+
+    private func enqueueLiveMutation(
+        op: String,
+        refreshShareUri: Bool = false,
+        onSuccess: (@MainActor () -> Void)? = nil,
+        rollback: (@MainActor () -> Void)? = nil,
+        _ work: @escaping @Sendable (LiveEngineActor) async throws -> Void
+    ) {
+        let engine = liveEngine
+        enqueueOperation { [weak self] in
+            guard let self, self.engineMode == .liveLocal else { return }
+            do {
+                try await work(engine)
+                self.lastEngineError = nil
+                onSuccess?()
+                await self.pollLiveBackendSnapshotAsync(forceShareUri: refreshShareUri)
+            } catch {
+                rollback?()
+                let detail = error.localizedDescription
+                self.lastEngineError = detail
+                self.logEvent(kind: .security, title: Self.friendlyMutationErrorTitle(op), detail: detail, tone: .error)
+            }
+        }
+    }
+
+    private func enqueueExtensionMutation(
+        op: String,
+        refreshShareUri: Bool = false,
+        onSuccess: (@MainActor () -> Void)? = nil,
+        rollback: (@MainActor () -> Void)? = nil,
+        _ work: @escaping @MainActor (TunnelController) async throws -> Void
+    ) {
+        enqueueOperation { [weak self] in
+            guard let self, self.engineMode == .systemExtension else { return }
+            do {
+                try await work(self.tunnelController)
+                self.lastEngineError = nil
+                onSuccess?()
+                await self.pollSystemExtensionStatusAsync(forceShareUri: refreshShareUri, surfaceSessionErrors: false)
+            } catch {
+                rollback?()
+                let detail = error.localizedDescription
+                self.lastEngineError = detail
+                self.logEvent(kind: .security, title: Self.friendlyMutationErrorTitle(op), detail: detail, tone: .error)
+            }
+        }
+    }
+
+    private func peerIndex(for identifier: String) -> Int? {
+        peers.firstIndex(where: { $0.id == identifier || $0.nodeIdHex == identifier || $0.slug == identifier })
+    }
+
+    private func resolvePeer(_ identifier: String) -> PeerItem? {
+        peerIndex(for: identifier).map { peers[$0] }
+    }
+
+    private func syncDerivedPreviewCounts() {
+        totalRekeys = peers.reduce(UInt64(0)) { $0 &+ $1.rekeysTotal }
+        configuredUdpRelays = relays.filter { $0.proto == .udp }.count
+        configuredTcpRelays = relays.filter { $0.proto == .tcp }.count
+        healthyRelaysCount = relays.filter { $0.health == .healthy }.count
+        relaysTotal = relays.count
+    }
+
+    private static func friendlyMutationErrorTitle(_ op: String) -> String {
+        switch op {
+        case "addRelay": return "Could not add relay"
+        case "removeRelay": return "Could not remove relay"
+        case "restoreDefaultRelays": return "Could not restore default relays"
+        case "setRelayOnly": return "Could not update relay-only mode"
+        case "setExitNode": return "Could not update exit node"
+        case "setPeerExitAllowed": return "Could not update exit permission"
+        case "setSplitDns": return "Could not update split DNS"
+        case "setCgnatIpv4": return "Could not update IPv4 CGNAT map"
+        case "reprobePeer": return "Could not re-probe peer"
+        case "renamePeer": return "Could not rename peer"
+        case "removePeer": return "Could not unpair peer"
+        case "pingPeer": return "Could not ping peer"
+        case "notifyWake": return "Wake recovery failed"
+        default: return "VPN action failed"
+        }
+    }
+
+    private static func currentTimestampString() -> String {
+        timestampFormatter.string(from: Date())
+    }
+
+    private static func emptyLocalIdentity() -> LocalIdentity {
+        LocalIdentity(
+            hostname: "initializing.mesh",
+            shortId: "—",
+            nodeIdHex: "",
+            ipv6: "—",
+            ipv4: "—",
+            defaultShareUri: ""
+        )
+    }
+}

@@ -1,0 +1,35 @@
+//! `ncmesh-vpn-core`: Shared L3 VPN packet routing, anti-spoof enforcement,
+//! `*.mesh` split-DNS responder, async `MeshService` wrapper, and panic-safe C ABI.
+
+pub mod addr_space;
+pub mod diag_ping;
+pub mod engine;
+pub mod ffi;
+mod json;
+pub mod packet;
+pub(crate) mod persistence;
+pub(crate) mod relay_probe;
+pub mod router;
+pub mod settings;
+pub(crate) mod snapshot;
+pub(crate) mod workers;
+
+pub use addr_space::{
+    AddressSpacePlan, HostOccupiedRanges, HostProbeMetadata, Ipv4Cidr, Ipv6Cidr,
+    candidate_local_ips, format_occupied_cidrs, merge_occupied_ranges, parse_occupied_cidrs,
+    probe_host_occupied_ranges, select_address_space,
+};
+pub use diag_ping::{
+    DIAG_FRAME_LEN, DiagFrame, PING_PREFIX, PONG_PREFIX, decode_frame, encode_ping, encode_pong,
+};
+pub use engine::{InboundCallback, VpnConfig, VpnEngine, VpnError};
+pub use packet::{
+    AntiSpoofVerdict, DnsLookup, IpVersion, PacketError, ParsedPacket, SplitDnsOutcome,
+    build_ipv4_udp_packet, build_ipv6_udp_packet, maybe_answer_mesh_dns, parse_ip_packet,
+    translate_ipv4_packet, translate_ipv6_packet, validate_inbound_source,
+};
+pub use router::{
+    LocalIdentity, OutboundRoute, PeerEntry, Router, UriPreview, deterministic_cgnat_ipv4,
+    parse_mesh_uri, redact_uri, sanitize_label, short_node_id,
+};
+pub use settings::VpnSettings;

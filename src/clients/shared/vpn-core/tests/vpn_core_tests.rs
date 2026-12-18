@@ -1,0 +1,3092 @@
+use std::ffi::{CStr, CString, c_void};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ncmesh::{MeshAddress, NodeId, SigningSeed};
+use ncmesh_vpn_core::ffi::*;
+use ncmesh_vpn_core::{
+    AddressSpacePlan, AntiSpoofVerdict, IpVersion, Ipv4Cidr, Ipv6Cidr, LocalIdentity,
+    OutboundRoute, PacketError, Router, SplitDnsOutcome, UriPreview, VpnConfig, VpnEngine,
+    VpnSettings, build_ipv4_udp_packet, build_ipv6_udp_packet, deterministic_cgnat_ipv4,
+    maybe_answer_mesh_dns, parse_ip_packet, redact_uri, validate_inbound_source,
+};
+use tempfile::tempdir;
+
+fn build_dns_query(txid: u16, fqdn: &str, qtype: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&txid.to_be_bytes());
+    out.extend_from_slice(&0x0100u16.to_be_bytes()); // RD=1 standard query
+    out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    out.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT=0
+    out.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
+    out.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
+    for label in fqdn.trim_end_matches('.').split('.') {
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // IN
+    out
+}
+
+#[test]
+fn settings_expose_centralized_defaults_and_overrides() {
+    let s = VpnSettings::default();
+    assert_eq!(s.tunnel().mtu(), 1280);
+    assert_eq!(s.tunnel().default_listen_addr(), "[::]:0");
+    assert_eq!(s.tunnel().default_udp_relay_port(), 443);
+    assert_eq!(s.tunnel().default_tcp_relay_port(), 443);
+    assert_eq!(s.tunnel().overlay_ipv6_prefix(), "fd00::/16");
+    assert_eq!(s.tunnel().cgnat_ipv4_prefix(), "100.64.0.0/10");
+    assert_eq!(s.tunnel().ipv6_overlay_candidates()[0], "fd00::/16");
+    assert!(s.tunnel().ipv6_overlay_candidates().contains(&"fd6e::/16"));
+    assert_eq!(s.tunnel().ipv4_overlay_candidates()[0], "100.64.0.0/10");
+    assert!(
+        s.tunnel()
+            .ipv4_overlay_candidates()
+            .contains(&"198.18.0.0/15")
+    );
+    assert_eq!(s.dns().port(), 53);
+    assert_eq!(s.dns().ttl_secs(), 60);
+    assert_eq!(s.limits().max_peers(), 128);
+    assert_eq!(s.limits().max_dynamic_tcp_trunks(), 16);
+    assert_eq!(s.limits().max_in_flight_queries(), 4096);
+    assert_eq!(s.limits().per_peer_udp_relay_cap(), 4);
+    assert_eq!(s.limits().per_peer_tcp_relay_cap(), 2);
+    assert_eq!(s.limits().max_dns_concurrent_lookups(), 8);
+    assert_eq!(s.limits().max_relay_resolved_ips(), 4);
+    assert_eq!(s.timers().dns_refresh_interval(), Duration::from_secs(60));
+    assert_eq!(s.timers().dns_lookup_timeout(), Duration::from_secs(2));
+    assert_eq!(s.timers().relay_probe_timeout(), Duration::from_secs(2));
+    assert_eq!(s.persistence().state_filename(), "vpn_desktop_state.tsv");
+    assert_eq!(s.persistence().file_mode(), 0o600);
+    assert_eq!(s.queues().rtt_sample_window_len(), 64);
+
+    let custom = s
+        .with_tx_queue_capacity(8)
+        .with_rx_queue_capacity(16)
+        .with_max_peers(4)
+        .with_rtt_sample_window_len(12)
+        .with_dns_refresh_interval(Duration::from_secs(15))
+        .with_dns_lookup_timeout(Duration::from_millis(500))
+        .with_relay_probe_timeout(Duration::from_millis(400));
+    assert_eq!(custom.queues().tx_capacity(), 8);
+    assert_eq!(custom.queues().rx_capacity(), 16);
+    assert_eq!(custom.queues().rtt_sample_window_len(), 12);
+    assert_eq!(custom.limits().max_peers(), 4);
+    assert_eq!(custom.timers().dns_refresh_interval_secs(), 15);
+    assert_eq!(
+        custom.timers().dns_lookup_timeout(),
+        Duration::from_millis(500)
+    );
+    assert_eq!(
+        custom.timers().relay_probe_timeout(),
+        Duration::from_millis(400)
+    );
+}
+
+#[test]
+fn packet_parser_validates_ipv6_and_ipv4_bounds() {
+    let settings = VpnSettings::default();
+
+    assert_eq!(parse_ip_packet(&[], &settings), Err(PacketError::Empty));
+    assert_eq!(
+        parse_ip_packet(
+            &vec![0x60; settings.tunnel().max_ip_packet_len() + 1],
+            &settings
+        ),
+        Err(PacketError::TooLarge)
+    );
+    assert_eq!(
+        parse_ip_packet(&[0x50; 40], &settings),
+        Err(PacketError::UnsupportedVersion(5))
+    );
+
+    // Valid IPv6 UDP packet
+    let src6: Ipv6Addr = "fd00:1111::1".parse().unwrap();
+    let dst6: Ipv6Addr = "fd00:2222::2".parse().unwrap();
+    let pkt6 = build_ipv6_udp_packet(src6, dst6, 12345, 53, b"abc");
+    let parsed6 = parse_ip_packet(&pkt6, &settings).unwrap();
+    assert_eq!(parsed6.version, IpVersion::V6);
+    assert_eq!(parsed6.src_ip, IpAddr::V6(src6));
+    assert_eq!(parsed6.dst_ip, IpAddr::V6(dst6));
+    assert_eq!(parsed6.protocol, 17);
+    assert_eq!(parsed6.payload_offset, 40);
+    assert_eq!(parsed6.total_len, pkt6.len());
+
+    // Truncated IPv6 packet fails
+    assert_eq!(
+        parse_ip_packet(&pkt6[..pkt6.len() - 1], &settings),
+        Err(PacketError::LengthMismatch)
+    );
+    assert_eq!(
+        parse_ip_packet(&pkt6[..20], &settings),
+        Err(PacketError::TruncatedHeader)
+    );
+
+    // Valid IPv4 UDP packet
+    let src4 = Ipv4Addr::new(100, 64, 1, 2);
+    let dst4 = Ipv4Addr::new(100, 64, 2, 3);
+    let pkt4 = build_ipv4_udp_packet(src4, dst4, 4000, 53, b"xyz");
+    let parsed4 = parse_ip_packet(&pkt4, &settings).unwrap();
+    assert_eq!(parsed4.version, IpVersion::V4);
+    assert_eq!(parsed4.src_ip, IpAddr::V4(src4));
+    assert_eq!(parsed4.dst_ip, IpAddr::V4(dst4));
+    assert_eq!(parsed4.payload_offset, 20);
+    assert_eq!(parsed4.total_len, pkt4.len());
+
+    // Invalid IHL < 5
+    let mut bad_ihl = pkt4.clone();
+    bad_ihl[0] = 0x43;
+    assert_eq!(
+        parse_ip_packet(&bad_ihl, &settings),
+        Err(PacketError::InvalidHeaderLength)
+    );
+
+    // Declared total_len > buffer length
+    let mut bad_len = pkt4.clone();
+    bad_len[2] = 0x0f;
+    bad_len[3] = 0xff;
+    assert_eq!(
+        parse_ip_packet(&bad_len, &settings),
+        Err(PacketError::LengthMismatch)
+    );
+}
+
+#[test]
+fn anti_spoof_enforces_strict_peer_source_and_exit_node_rules() {
+    let settings = VpnSettings::default();
+    let plan = AddressSpacePlan::canonical();
+    let peer_id = NodeId([0x42; 48]);
+    let peer_v6 = peer_id.overlay_ipv6();
+    let peer_v4 = deterministic_cgnat_ipv4(&peer_id, &settings);
+    let dst_v6: Ipv6Addr = "fd00:aaaa::1".parse().unwrap();
+    let dst_v4 = Ipv4Addr::new(100, 64, 9, 9);
+
+    // Matching overlay IPv6 -> Allow
+    let ok6 = build_ipv6_udp_packet(peer_v6, dst_v6, 1000, 2000, b"ok");
+    let p_ok6 = parse_ip_packet(&ok6, &settings).unwrap();
+    assert_eq!(
+        validate_inbound_source(&p_ok6, peer_v6, Some(peer_v4), false, &plan, &settings),
+        AntiSpoofVerdict::Allow
+    );
+
+    // Spoofed overlay IPv6 from non-exit peer -> Drop
+    let spoof6 = build_ipv6_udp_packet(
+        "fd00:dead:beef::1".parse().unwrap(),
+        dst_v6,
+        1000,
+        2000,
+        b"bad",
+    );
+    let p_spoof6 = parse_ip_packet(&spoof6, &settings).unwrap();
+    assert_eq!(
+        validate_inbound_source(&p_spoof6, peer_v6, Some(peer_v4), false, &plan, &settings),
+        AntiSpoofVerdict::DropSpoofed
+    );
+
+    // Matching CGNAT IPv4 -> Allow when enabled, Drop when disabled
+    let ok4 = build_ipv4_udp_packet(peer_v4, dst_v4, 1000, 2000, b"ok4");
+    let p_ok4 = parse_ip_packet(&ok4, &settings).unwrap();
+    assert_eq!(
+        validate_inbound_source(&p_ok4, peer_v6, Some(peer_v4), false, &plan, &settings),
+        AntiSpoofVerdict::Allow
+    );
+    assert_eq!(
+        validate_inbound_source(&p_ok4, peer_v6, None, false, &plan, &settings),
+        AntiSpoofVerdict::DropSpoofed
+    );
+
+    // Internet src_ip -> Drop unless peer is active authorized Exit Node
+    let wan4 = build_ipv4_udp_packet(Ipv4Addr::new(1, 1, 1, 1), dst_v4, 443, 50000, b"tls");
+    let p_wan4 = parse_ip_packet(&wan4, &settings).unwrap();
+    assert_eq!(
+        validate_inbound_source(&p_wan4, peer_v6, Some(peer_v4), false, &plan, &settings),
+        AntiSpoofVerdict::DropSpoofed
+    );
+    assert_eq!(
+        validate_inbound_source(&p_wan4, peer_v6, Some(peer_v4), true, &plan, &settings),
+        AntiSpoofVerdict::Allow
+    );
+
+    // Even an active authorized Exit Node must NEVER spoof loopback, unspecified, link-local,
+    // overlay prefixes (canonical or shifted), or local split-DNS server IPs!
+    let shifted_plan = AddressSpacePlan::from_prefixes(
+        Ipv6Cidr::parse_cidr("fd6e::/16").unwrap(),
+        Some(Ipv4Cidr::parse_cidr("198.18.0.0/15").unwrap()),
+        Some("test shift v6".to_string()),
+        Some("test shift v4".to_string()),
+    );
+    for forbidden_v4 in [
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::UNSPECIFIED,
+        Ipv4Addr::new(169, 254, 1, 1),
+        Ipv4Addr::new(224, 0, 0, 1),
+        Ipv4Addr::new(100, 64, 0, 53),  // canonical split-DNS server
+        Ipv4Addr::new(100, 64, 12, 34), // another peer's canonical CGNAT IP
+        Ipv4Addr::new(198, 18, 0, 53),  // shifted split-DNS server
+        Ipv4Addr::new(198, 19, 42, 42), // another peer's shifted overlay IP
+    ] {
+        let pkt = build_ipv4_udp_packet(forbidden_v4, dst_v4, 80, 50000, b"x");
+        let parsed = parse_ip_packet(&pkt, &settings).unwrap();
+        assert_eq!(
+            validate_inbound_source(
+                &parsed,
+                peer_v6,
+                Some(peer_v4),
+                true,
+                &shifted_plan,
+                &settings
+            ),
+            AntiSpoofVerdict::DropSpoofed,
+            "Exit Node MUST NOT spoof IPv4 {forbidden_v4}"
+        );
+    }
+    for forbidden_v6 in [
+        Ipv6Addr::LOCALHOST,
+        Ipv6Addr::UNSPECIFIED,
+        "fe80::1".parse::<Ipv6Addr>().unwrap(),
+        "ff02::1".parse::<Ipv6Addr>().unwrap(),
+        "fd00::53".parse::<Ipv6Addr>().unwrap(), // canonical split-DNS server
+        "fd00:dead:beef::1".parse::<Ipv6Addr>().unwrap(), // another peer's canonical overlay IP
+        "fd6e::53".parse::<Ipv6Addr>().unwrap(), // shifted split-DNS server
+        "fd6e:dead:beef::1".parse::<Ipv6Addr>().unwrap(), // another peer's shifted overlay IP
+    ] {
+        let pkt = build_ipv6_udp_packet(forbidden_v6, dst_v6, 80, 50000, b"x");
+        let parsed = parse_ip_packet(&pkt, &settings).unwrap();
+        assert_eq!(
+            validate_inbound_source(
+                &parsed,
+                peer_v6,
+                Some(peer_v4),
+                true,
+                &shifted_plan,
+                &settings
+            ),
+            AntiSpoofVerdict::DropSpoofed,
+            "Exit Node MUST NOT spoof IPv6 {forbidden_v6}"
+        );
+    }
+    // Exit Node's OWN canonical peer_v6 / peer_v4 and public WAN IPv6 remain allowed.
+    assert_eq!(
+        validate_inbound_source(
+            &p_ok6,
+            peer_v6,
+            Some(peer_v4),
+            true,
+            &shifted_plan,
+            &settings
+        ),
+        AntiSpoofVerdict::Allow
+    );
+    assert_eq!(
+        validate_inbound_source(
+            &p_ok4,
+            peer_v6,
+            Some(peer_v4),
+            true,
+            &shifted_plan,
+            &settings
+        ),
+        AntiSpoofVerdict::Allow
+    );
+    let wan6 = build_ipv6_udp_packet(
+        "2606:4700:4700::1111".parse().unwrap(),
+        dst_v6,
+        443,
+        50000,
+        b"tls6",
+    );
+    let p_wan6 = parse_ip_packet(&wan6, &settings).unwrap();
+    assert_eq!(
+        validate_inbound_source(
+            &p_wan6,
+            peer_v6,
+            Some(peer_v4),
+            true,
+            &shifted_plan,
+            &settings
+        ),
+        AntiSpoofVerdict::Allow
+    );
+}
+
+#[test]
+fn router_routing_exit_policy_and_uri_redaction() {
+    let settings = VpnSettings::default();
+    let local_id = NodeId([0x11; 48]);
+    let peer_id = NodeId([0x22; 48]);
+    let local = LocalIdentity::from_node_id(
+        local_id,
+        Some("macbook-ds"),
+        "127.0.0.1:51820".parse().unwrap(),
+        &settings,
+    );
+    let mut router = Router::new(local.clone(), settings.clone());
+    assert!(settings.tunnel().is_overlay_ipv6(local.overlay_ipv6));
+    assert!(settings.tunnel().is_cgnat_ipv4(local.cgnat_ipv4));
+
+    let entry = router
+        .upsert_peer(peer_id, Some("studio-mac"), None)
+        .unwrap();
+    let peer_v6 = entry.overlay_ipv6;
+    let peer_v4 = entry.cgnat_ipv4;
+    assert_ne!(peer_v6, local.overlay_ipv6);
+    assert_ne!(peer_v4, local.cgnat_ipv4);
+
+    assert_eq!(
+        router.resolve_outbound(IpAddr::V6(peer_v6), true),
+        OutboundRoute::Peer(peer_id)
+    );
+    assert_eq!(
+        router.resolve_outbound(IpAddr::V4(peer_v4), true),
+        OutboundRoute::Peer(peer_id)
+    );
+    assert_eq!(
+        router.resolve_outbound(IpAddr::V4(peer_v4), false),
+        OutboundRoute::Drop
+    );
+    assert_eq!(
+        router.resolve_outbound(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), true),
+        OutboundRoute::Drop
+    );
+
+    // Exit node requires explicit authorization first
+    assert!(router.set_active_exit_node(Some(peer_id)).is_err());
+    assert!(router.set_peer_exit_allowed(peer_id, true));
+    assert!(router.set_active_exit_node(Some(peer_id)).is_ok());
+    assert_eq!(
+        router.resolve_outbound(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), true),
+        OutboundRoute::ExitNode(peer_id)
+    );
+
+    // Revoking exit permission immediately clears active exit node
+    assert!(router.set_peer_exit_allowed(peer_id, false));
+    assert_eq!(router.active_exit_node(), None);
+    assert_eq!(
+        router.resolve_outbound(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), true),
+        OutboundRoute::Drop
+    );
+
+    // Permanent private 0.1.5 URI parsing and secret redaction
+    let seed = SigningSeed::derive_from_root(&[7u8; 32]);
+    let pk = seed.public_key().unwrap();
+    let private_uri = format!(
+        "ncmesh://{}@127.0.0.1:47620?tcp=127.0.0.1:443&direct=192.168.1.99:51820#build-box",
+        pk.node_id().to_b64url()
+    );
+    let redacted = redact_uri(&private_uri, &settings);
+    assert!(redacted.contains("?[REDACTED]"));
+    assert!(!redacted.contains("192.168.1.99"));
+    assert!(!redacted.contains("tcp="));
+    assert!(redacted.ends_with("#build-box"));
+
+    let preview = UriPreview::parse(&private_uri, &settings);
+    assert!(preview.valid);
+    assert_eq!(preview.peer_name.as_deref(), Some("build-box"));
+    assert_eq!(preview.fqdn.as_deref(), Some("build-box.mesh"));
+    assert!(preview.has_query_params);
+    assert!(preview.redacted_uri.contains("?[REDACTED]"));
+    let preview_json = preview.to_json();
+    assert!(preview_json.contains("\"valid\":true"));
+    assert!(!preview_json.contains("192.168.1.99"));
+
+    // Real 0.1.5 permanent private token redaction check
+    let synthetic_priv = format!(
+        "ncmesh://{}@relay.example:47620?secret=supersecret#lab",
+        "A".repeat(4196)
+    );
+    let redacted_priv = redact_uri(&synthetic_priv, &settings);
+    assert!(!redacted_priv.contains(&"A".repeat(32)));
+    assert!(!redacted_priv.contains("supersecret"));
+    assert!(redacted_priv.contains("?[REDACTED]"));
+}
+
+#[test]
+fn split_dns_answers_aaaa_a_nodata_nxdomain_and_ignores_non_mesh() {
+    let settings = VpnSettings::default();
+    let local_id = NodeId([0x10; 48]);
+    let peer_id = NodeId([0x20; 48]);
+    let local = LocalIdentity::from_node_id(
+        local_id,
+        Some("macbook-ds"),
+        "127.0.0.1:51820".parse().unwrap(),
+        &settings,
+    );
+    let mut router = Router::new(local.clone(), settings.clone());
+    let peer = router
+        .upsert_peer(peer_id, Some("studio-mac"), None)
+        .unwrap();
+    let peer_v6 = peer.overlay_ipv6;
+    let peer_v4 = peer.cgnat_ipv4;
+
+    let dns_v6 = settings.dns().server_ipv6();
+    let dns_v4 = Some(settings.dns().server_ipv4());
+
+    // 1. AAAA over IPv6 UDP/53
+    let q_aaaa = build_dns_query(0x1234, "studio-mac.mesh", 28);
+    let pkt6 = build_ipv6_udp_packet(
+        local.overlay_ipv6,
+        "fd00::53".parse().unwrap(),
+        55555,
+        53,
+        &q_aaaa,
+    );
+    let parsed6 = parse_ip_packet(&pkt6, &settings).unwrap();
+    let SplitDnsOutcome::Reply { packet: rep6, af } =
+        maybe_answer_mesh_dns(&pkt6, &parsed6, &router, true, dns_v6, dns_v4, &settings)
+    else {
+        panic!("expected AAAA reply");
+    };
+    assert_eq!(af, 6);
+    let rep_parsed = parse_ip_packet(&rep6, &settings).unwrap();
+    assert_eq!(rep_parsed.dst_ip, IpAddr::V6(local.overlay_ipv6));
+    let dns6 = &rep6[rep_parsed.payload_offset + 8..];
+    assert_eq!(&dns6[0..2], &[0x12, 0x34]); // txid preserved
+    assert_eq!(u16::from_be_bytes([dns6[6], dns6[7]]), 1); // ANCOUNT=1
+    assert_eq!(&dns6[dns6.len() - 16..], &peer_v6.octets());
+
+    // 2. A over IPv4 UDP/53
+    let q_a = build_dns_query(0x5678, "studio-mac.mesh", 1);
+    let pkt4 = build_ipv4_udp_packet(
+        local.cgnat_ipv4,
+        Ipv4Addr::new(100, 64, 0, 1),
+        44444,
+        53,
+        &q_a,
+    );
+    let parsed4 = parse_ip_packet(&pkt4, &settings).unwrap();
+    let SplitDnsOutcome::Reply {
+        packet: rep4,
+        af: af4,
+    } = maybe_answer_mesh_dns(&pkt4, &parsed4, &router, true, dns_v6, dns_v4, &settings)
+    else {
+        panic!("expected A reply");
+    };
+    assert_eq!(af4, 4);
+    let rep4_parsed = parse_ip_packet(&rep4, &settings).unwrap();
+    let dns4 = &rep4[rep4_parsed.payload_offset + 8..];
+    assert_eq!(&dns4[0..2], &[0x56, 0x78]);
+    assert_eq!(u16::from_be_bytes([dns4[6], dns4[7]]), 1);
+    assert_eq!(&dns4[dns4.len() - 4..], &peer_v4.octets());
+
+    // 3. Unknown *.mesh -> NXDOMAIN (RCODE=3, ANCOUNT=0)
+    let q_nx = build_dns_query(0x9999, "missing-peer.mesh", 28);
+    let pkt_nx = build_ipv6_udp_packet(
+        local.overlay_ipv6,
+        "fd00::53".parse().unwrap(),
+        55556,
+        53,
+        &q_nx,
+    );
+    let parsed_nx = parse_ip_packet(&pkt_nx, &settings).unwrap();
+    let SplitDnsOutcome::Reply { packet: rep_nx, .. } = maybe_answer_mesh_dns(
+        &pkt_nx, &parsed_nx, &router, true, dns_v6, dns_v4, &settings,
+    ) else {
+        panic!("expected NXDOMAIN reply");
+    };
+    let dns_nx = &rep_nx[48..];
+    assert_eq!(u16::from_be_bytes([dns_nx[2], dns_nx[3]]) & 0x000f, 3);
+    assert_eq!(u16::from_be_bytes([dns_nx[6], dns_nx[7]]), 0);
+
+    // 4. Subdomain `api.studio-mac.mesh` falls back to rightmost label before `.mesh` (`studio-mac`).
+    let q_sub = build_dns_query(0x7777, "api.v2.studio-mac.mesh", 28);
+    let pkt_sub = build_ipv6_udp_packet(
+        local.overlay_ipv6,
+        settings.dns().server_ipv6(),
+        55556,
+        53,
+        &q_sub,
+    );
+    let parsed_sub = parse_ip_packet(&pkt_sub, &settings).unwrap();
+    let SplitDnsOutcome::Reply {
+        packet: rep_sub,
+        af: af_sub,
+    } = maybe_answer_mesh_dns(
+        &pkt_sub,
+        &parsed_sub,
+        &router,
+        true,
+        dns_v6,
+        dns_v4,
+        &settings,
+    )
+    else {
+        panic!("expected subdomain AAAA reply");
+    };
+    assert_eq!(af_sub, 6);
+    let dns_sub = &rep_sub[48..];
+    assert_eq!(u16::from_be_bytes([dns_sub[2], dns_sub[3]]) & 0x000f, 0); // NOERROR
+    assert_eq!(u16::from_be_bytes([dns_sub[6], dns_sub[7]]), 1); // ANCOUNT=1
+    assert_eq!(&dns_sub[dns_sub.len() - 16..], &peer_v6.octets());
+
+    // 5. Non-mesh query sent directly to local split-DNS server (fd00::53 / 100.64.0.53) -> REFUSED (RCODE=5)
+    let q_ext = build_dns_query(0xaaaa, "example.com", 28);
+    let pkt_ext_v6 = build_ipv6_udp_packet(
+        local.overlay_ipv6,
+        settings.dns().server_ipv6(),
+        55557,
+        53,
+        &q_ext,
+    );
+    let parsed_ext_v6 = parse_ip_packet(&pkt_ext_v6, &settings).unwrap();
+    let SplitDnsOutcome::Reply {
+        packet: rep_refused_v6,
+        af: af_ref_v6,
+    } = maybe_answer_mesh_dns(
+        &pkt_ext_v6,
+        &parsed_ext_v6,
+        &router,
+        true,
+        dns_v6,
+        dns_v4,
+        &settings,
+    )
+    else {
+        panic!("expected REFUSED reply for non-.mesh query to fd00::53");
+    };
+    assert_eq!(af_ref_v6, 6);
+    let dns_ref_v6 = &rep_refused_v6[48..];
+    assert_eq!(
+        u16::from_be_bytes([dns_ref_v6[2], dns_ref_v6[3]]) & 0x000f,
+        5
+    ); // REFUSED
+    assert_eq!(u16::from_be_bytes([dns_ref_v6[6], dns_ref_v6[7]]), 0);
+
+    let pkt_ext_v4 = build_ipv4_udp_packet(
+        local.cgnat_ipv4,
+        settings.dns().server_ipv4(),
+        55558,
+        53,
+        &q_ext,
+    );
+    let parsed_ext_v4 = parse_ip_packet(&pkt_ext_v4, &settings).unwrap();
+    let SplitDnsOutcome::Reply {
+        packet: rep_refused_v4,
+        af: af_ref_v4,
+    } = maybe_answer_mesh_dns(
+        &pkt_ext_v4,
+        &parsed_ext_v4,
+        &router,
+        true,
+        dns_v6,
+        dns_v4,
+        &settings,
+    )
+    else {
+        panic!("expected REFUSED reply for non-.mesh query to 100.64.0.53");
+    };
+    assert_eq!(af_ref_v4, 4);
+    let dns_ref_v4 = &rep_refused_v4[28..];
+    assert_eq!(
+        u16::from_be_bytes([dns_ref_v4[2], dns_ref_v4[3]]) & 0x000f,
+        5
+    ); // REFUSED
+    assert_eq!(u16::from_be_bytes([dns_ref_v4[6], dns_ref_v4[7]]), 0);
+
+    // 6. Non-mesh query sent to an external DNS server (e.g. 1.1.1.1) -> NotMeshDns
+    let pkt_wan_dns = build_ipv4_udp_packet(
+        local.cgnat_ipv4,
+        Ipv4Addr::new(1, 1, 1, 1),
+        55559,
+        53,
+        &q_ext,
+    );
+    let parsed_wan_dns = parse_ip_packet(&pkt_wan_dns, &settings).unwrap();
+    assert_eq!(
+        maybe_answer_mesh_dns(
+            &pkt_wan_dns,
+            &parsed_wan_dns,
+            &router,
+            true,
+            dns_v6,
+            dns_v4,
+            &settings,
+        ),
+        SplitDnsOutcome::NotMeshDns
+    );
+}
+
+#[tokio::test]
+async fn two_node_loopback_l3_ipv6_dns_and_anti_spoof() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+
+    let mut cfg_a = VpnConfig::new(dir_a.path(), "127.0.0.1:0".parse::<SocketAddr>().unwrap());
+    cfg_a.node_name = Some("alpha".to_string());
+    cfg_a.settings = VpnSettings::default().with_status_poll_interval(Duration::from_millis(50));
+
+    let mut cfg_b = VpnConfig::new(dir_b.path(), "127.0.0.1:0".parse::<SocketAddr>().unwrap());
+    cfg_b.node_name = Some("beta".to_string());
+    cfg_b.settings = VpnSettings::default().with_status_poll_interval(Duration::from_millis(50));
+
+    let eng_a = VpnEngine::new(cfg_a).unwrap();
+    let eng_b = VpnEngine::new(cfg_b).unwrap();
+
+    let (tx_a_in, mut rx_a_in) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, u8)>();
+    let (tx_b_in, mut rx_b_in) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, u8)>();
+
+    eng_a.set_inbound_callback(Some(Arc::new(move |pkt, af| {
+        let _ = tx_a_in.send((pkt.to_vec(), af));
+    })));
+    eng_b.set_inbound_callback(Some(Arc::new(move |pkt, af| {
+        let _ = tx_b_in.send((pkt.to_vec(), af));
+    })));
+
+    eng_a.start_async().await.unwrap();
+    eng_b.start_async().await.unwrap();
+
+    let id_a = eng_a.local_identity().unwrap();
+    let id_b = eng_b.local_identity().unwrap();
+
+    // Node B exports a 0.1.5 permanent private URI with direct loopback hint
+    let uri_b = eng_b.share_uri_async(true, false, true).await.unwrap();
+    assert!(uri_b.starts_with("ncmesh://"));
+    assert!(uri_b.contains("direct="));
+    let parsed_uri_b = MeshAddress::parse(&uri_b).unwrap();
+    assert!(parsed_uri_b.invite.is_some());
+    assert_eq!(parsed_uri_b.node_id, id_b.node_id);
+
+    // Node A pairs Node B via its permanent private URI
+    let paired_id = eng_a.pair_uri_async(&uri_b).await.unwrap();
+    assert_eq!(paired_id, id_b.node_id);
+
+    // Wait for mutual authenticated connection over direct loopback UDP
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let snap_a = eng_a.snapshot_json();
+        let snap_b = eng_b.snapshot_json();
+        if snap_a.contains("\"peers_online\":1") && snap_b.contains("\"peers_online\":1") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "nodes failed to connect in loopback:\nA={snap_a}\nB={snap_b}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 1. Local *.mesh split-DNS query on Node A resolves beta.mesh -> id_b.overlay_ipv6
+    let dns_q = build_dns_query(0x4242, "beta.mesh", 28);
+    let dns_pkt = build_ipv6_udp_packet(
+        id_a.overlay_ipv6,
+        "fd00::53".parse().unwrap(),
+        54321,
+        53,
+        &dns_q,
+    );
+    eng_a.inject_outbound_packet(&dns_pkt).unwrap();
+    let (dns_rep, dns_af) = tokio::time::timeout(Duration::from_secs(2), rx_a_in.recv())
+        .await
+        .expect("dns reply timeout")
+        .expect("dns channel closed");
+    assert_eq!(dns_af, 6);
+    assert_eq!(&dns_rep[dns_rep.len() - 16..], &id_b.overlay_ipv6.octets());
+
+    // 2. Authentic L3 IPv6 datagram from A -> B
+    let payload_ab = b"hello-ncmesh-vpn-l3-ipv6";
+    let pkt_ab = build_ipv6_udp_packet(
+        id_a.overlay_ipv6,
+        id_b.overlay_ipv6,
+        40000,
+        40001,
+        payload_ab,
+    );
+    eng_a.inject_outbound_packet(&pkt_ab).unwrap();
+
+    let (got_b, af_b) = tokio::time::timeout(Duration::from_secs(3), rx_b_in.recv())
+        .await
+        .expect("B did not receive A's IPv6 packet")
+        .expect("B inbound channel closed");
+    assert_eq!(af_b, 6);
+    assert_eq!(got_b, pkt_ab);
+
+    // 3. Spoofed L3 IPv6 datagram from A (wrong src_ip) -> MUST be dropped by B's anti-spoof filter
+    let spoofed_src: Ipv6Addr = "fd00:dead:beef::9999".parse().unwrap();
+    let spoof_pkt = build_ipv6_udp_packet(spoofed_src, id_b.overlay_ipv6, 40002, 40003, b"spoofed");
+    eng_a.inject_outbound_packet(&spoof_pkt).unwrap();
+
+    // Send a follow-up authentic packet so we have a deterministic barrier proving the spoofed packet arrived & was dropped
+    let sentinel = build_ipv6_udp_packet(
+        id_a.overlay_ipv6,
+        id_b.overlay_ipv6,
+        40004,
+        40005,
+        b"sentinel",
+    );
+    eng_a.inject_outbound_packet(&sentinel).unwrap();
+
+    let (got_sentinel, _) = tokio::time::timeout(Duration::from_secs(3), rx_b_in.recv())
+        .await
+        .expect("B did not receive sentinel packet")
+        .expect("B inbound channel closed");
+    assert_eq!(
+        got_sentinel, sentinel,
+        "spoofed packet must never reach inbound callback!"
+    );
+
+    let diag_b = eng_b.diagnostics_text();
+    assert!(
+        diag_b.contains("spoof_drops=1"),
+        "expected spoof drop in diagnostics:\n{diag_b}"
+    );
+
+    // 4. Diagnostics redaction check on Node A: never contains raw private share or ?direct= query
+    let diag_a = eng_a.diagnostics_text();
+    assert!(diag_a.contains("seed: [PRIVATE 0600 — omitted]"));
+    assert!(diag_a.contains("?[REDACTED]"));
+    assert!(!diag_a.contains("direct="));
+    // Extract the raw authority token from uri_b and ensure it never appears in diag_a
+    let raw_token = uri_b
+        .strip_prefix("ncmesh://")
+        .unwrap()
+        .split(['@', '?', '#'])
+        .next()
+        .unwrap();
+    assert!(raw_token.len() > 100);
+    assert!(
+        !diag_a.contains(raw_token),
+        "private share leaked into diagnostics!"
+    );
+
+    // 5. Exit-node authorization over the wire:
+    //    Send a non-overlay internet IPv6 packet (src=2001:db8::99) from A -> B.
+    //    Before exit authorization on B, it must be dropped.
+    let wan_src: Ipv6Addr = "2001:db8::99".parse().unwrap();
+    let exit_pkt = build_ipv6_udp_packet(wan_src, id_b.overlay_ipv6, 443, 55000, b"exit-reply");
+    eng_a.inject_outbound_packet(&exit_pkt).unwrap();
+    let barrier = build_ipv6_udp_packet(
+        id_a.overlay_ipv6,
+        id_b.overlay_ipv6,
+        40006,
+        40007,
+        b"barrier",
+    );
+    eng_a.inject_outbound_packet(&barrier).unwrap();
+    let (got_barrier, _) = tokio::time::timeout(Duration::from_secs(3), rx_b_in.recv())
+        .await
+        .expect("B did not receive barrier packet")
+        .expect("B inbound channel closed");
+    assert_eq!(
+        got_barrier, barrier,
+        "unauthorized exit packet must be dropped!"
+    );
+
+    // Grant exit authorization & activate A as B's exit node, then re-send!
+    eng_b
+        .set_peer_exit_allowed(&id_a.node_id.to_string(), true)
+        .unwrap();
+    eng_b
+        .set_exit_node(Some(&id_a.node_id.to_string()))
+        .unwrap();
+
+    let exit_pkt_allowed =
+        build_ipv6_udp_packet(wan_src, id_b.overlay_ipv6, 443, 55001, b"exit-allowed");
+    eng_a.inject_outbound_packet(&exit_pkt_allowed).unwrap();
+
+    let (got_exit, af_exit) = tokio::time::timeout(Duration::from_secs(3), rx_b_in.recv())
+        .await
+        .expect("B did not receive authorized exit-node packet")
+        .expect("B inbound channel closed");
+    assert_eq!(af_exit, 6);
+    assert_eq!(got_exit, exit_pkt_allowed);
+
+    // Revoke exit authorization and verify active exit node clears
+    eng_b
+        .set_peer_exit_allowed(&id_a.node_id.to_string(), false)
+        .unwrap();
+    let snap_b_after = eng_b.snapshot_json();
+    assert!(snap_b_after.contains("\"exit_node_id\":null"));
+
+    eng_a.stop_async().await.unwrap();
+    eng_b.stop_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn bounded_tx_queue_drops_at_edge_without_blocking() {
+    let dir = tempdir().unwrap();
+    let mut cfg = VpnConfig::new(dir.path(), "127.0.0.1:0".parse::<SocketAddr>().unwrap());
+    cfg.node_name = Some("bounded".to_string());
+    cfg.settings = VpnSettings::default().with_tx_queue_capacity(1);
+
+    let eng = VpnEngine::new(cfg).unwrap();
+    eng.start_async().await.unwrap();
+
+    let local = eng.local_identity().unwrap();
+    let remote_id = NodeId([0x77; 48]);
+    let remote_uri = format!("ncmesh://{}#remote", remote_id.to_b64url());
+    // Note: pairing a public-only URI records the peer in Router even though first-time
+    // MeshService enrollment requires a permanent private address; ignore MeshService error
+    // if any, or use a valid permanent private address from a generated seed.
+    let _ = remote_uri;
+
+    let remote_dir = tempdir().unwrap();
+    let remote_eng = VpnEngine::new(VpnConfig::new(
+        remote_dir.path(),
+        "127.0.0.1:0".parse().unwrap(),
+    ))
+    .unwrap();
+    remote_eng.start_async().await.unwrap();
+    let remote_priv = remote_eng
+        .share_uri_async(true, false, false)
+        .await
+        .unwrap();
+    let remote_v6 = remote_eng.local_identity().unwrap().overlay_ipv6;
+    remote_eng.stop_async().await.unwrap();
+
+    eng.pair_uri_async(&remote_priv).await.unwrap();
+
+    let pkt = build_ipv6_udp_packet(local.overlay_ipv6, remote_v6, 1234, 5678, b"burst");
+    // Flood rapidly; must never hang or panic, and returns Ok or VpnError::Busy.
+    for _ in 0..64 {
+        let res = eng.inject_outbound_packet(&pkt);
+        assert!(
+            matches!(res, Ok(()) | Err(ncmesh_vpn_core::VpnError::Busy)),
+            "unexpected inject error: {res:?}"
+        );
+    }
+
+    eng.stop_async().await.unwrap();
+}
+
+#[test]
+fn c_ffi_round_trip_and_null_safety() {
+    // Null / invalid safety on all entrypoints (must never crash or panic)
+    unsafe {
+        assert!(
+            ncmesh_vpn_create(
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                false,
+                false
+            )
+            .is_null()
+        );
+        assert_eq!(
+            ncmesh_vpn_start(std::ptr::null_mut()),
+            NCMESH_VPN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            ncmesh_vpn_stop(std::ptr::null_mut()),
+            NCMESH_VPN_ERR_INVALID_ARG
+        );
+        ncmesh_vpn_destroy(std::ptr::null_mut());
+        assert_eq!(
+            ncmesh_vpn_inject_outbound_packet(std::ptr::null_mut(), std::ptr::null(), 0),
+            NCMESH_VPN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            ncmesh_vpn_set_inbound_callback(std::ptr::null_mut(), None, std::ptr::null_mut()),
+            NCMESH_VPN_ERR_INVALID_ARG
+        );
+        assert!(ncmesh_vpn_snapshot_json(std::ptr::null_mut()).is_null());
+        assert!(ncmesh_vpn_diagnostics_text(std::ptr::null_mut()).is_null());
+        assert_eq!(
+            ncmesh_vpn_set_relay_only(std::ptr::null_mut(), true),
+            NCMESH_VPN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            ncmesh_vpn_set_exit_node(std::ptr::null_mut(), std::ptr::null()),
+            NCMESH_VPN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            ncmesh_vpn_set_peer_exit_allowed(std::ptr::null_mut(), std::ptr::null(), true),
+            NCMESH_VPN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            ncmesh_vpn_pair_uri(std::ptr::null_mut(), std::ptr::null()),
+            NCMESH_VPN_ERR_INVALID_ARG
+        );
+        assert!(ncmesh_vpn_share_uri(std::ptr::null_mut(), true, false, false).is_null());
+        assert!(ncmesh_vpn_parse_uri_preview_json(std::ptr::null()).is_null());
+        assert_eq!(
+            ncmesh_vpn_add_relay(std::ptr::null_mut(), std::ptr::null(), false),
+            NCMESH_VPN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            ncmesh_vpn_remove_relay(std::ptr::null_mut(), std::ptr::null(), false),
+            NCMESH_VPN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            ncmesh_vpn_reprobe_peer(std::ptr::null_mut(), std::ptr::null()),
+            NCMESH_VPN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            ncmesh_vpn_notify_wake(std::ptr::null_mut()),
+            NCMESH_VPN_ERR_INVALID_ARG
+        );
+        ncmesh_vpn_free_string(std::ptr::null_mut());
+    }
+
+    // Full C FFI lifecycle + callback + DNS + controls round-trip
+    let dir = tempdir().unwrap();
+    let c_state = CString::new(dir.path().to_str().unwrap()).unwrap();
+    let c_name = CString::new("ffi-mac").unwrap();
+    let c_listen = CString::new("127.0.0.1:0").unwrap();
+
+    struct Capture {
+        packets: Mutex<Vec<(Vec<u8>, u8)>>,
+    }
+    extern "C" fn on_inbound(ctx: *mut c_void, pkt: *const u8, len: usize, af: u8) {
+        let cap = unsafe { &*(ctx as *const Capture) };
+        let bytes = unsafe { std::slice::from_raw_parts(pkt, len) }.to_vec();
+        cap.packets.lock().unwrap().push((bytes, af));
+    }
+
+    let capture = Box::new(Capture {
+        packets: Mutex::new(Vec::new()),
+    });
+    let capture_ptr = (&*capture as *const Capture) as *mut c_void;
+
+    unsafe {
+        let handle = ncmesh_vpn_create(
+            c_state.as_ptr(),
+            std::ptr::null(),
+            c_name.as_ptr(),
+            c_listen.as_ptr(),
+            false,
+            false,
+        );
+        assert!(!handle.is_null());
+        assert_eq!(
+            ncmesh_vpn_set_inbound_callback(handle, Some(on_inbound), capture_ptr),
+            NCMESH_VPN_OK
+        );
+        assert_eq!(ncmesh_vpn_start(handle), NCMESH_VPN_OK);
+        assert_eq!(ncmesh_vpn_start(handle), NCMESH_VPN_ERR_ALREADY_STARTED);
+
+        // Share permanent private URI & preview-parse it via FFI
+        let share_ptr = ncmesh_vpn_share_uri(handle, true, false, true);
+        assert!(!share_ptr.is_null());
+        let share_str = CStr::from_ptr(share_ptr).to_str().unwrap().to_string();
+        assert!(share_str.starts_with("ncmesh://"));
+        ncmesh_vpn_free_string(share_ptr);
+
+        let c_share = CString::new(share_str).unwrap();
+        let preview_ptr = ncmesh_vpn_parse_uri_preview_json(c_share.as_ptr());
+        assert!(!preview_ptr.is_null());
+        let preview_str = CStr::from_ptr(preview_ptr).to_str().unwrap().to_string();
+        assert!(preview_str.contains("\"valid\":true"));
+        assert!(preview_str.contains("\"is_permanent_private\":true"));
+        assert!(preview_str.contains("?[REDACTED]"));
+        ncmesh_vpn_free_string(preview_ptr);
+
+        // Local DNS query via C FFI inject_outbound_packet -> invokes C callback!
+        let snap_ptr = ncmesh_vpn_snapshot_json(handle);
+        assert!(!snap_ptr.is_null());
+        let snap_str = CStr::from_ptr(snap_ptr).to_str().unwrap().to_string();
+        assert!(snap_str.contains("\"running\":true"));
+        assert!(snap_str.contains("\"status\":\"connected\""));
+        assert!(snap_str.contains("\"fqdn\":\"ffi-mac.mesh\""));
+        assert!(!snap_str.to_ascii_lowercase().contains("protected"));
+        ncmesh_vpn_free_string(snap_ptr);
+
+        let dns_q = build_dns_query(0x7777, "ffi-mac.mesh", 28);
+        let dns_pkt = build_ipv6_udp_packet(
+            "fd00::1".parse().unwrap(),
+            "fd00::53".parse().unwrap(),
+            50000,
+            53,
+            &dns_q,
+        );
+        assert_eq!(
+            ncmesh_vpn_inject_outbound_packet(handle, dns_pkt.as_ptr(), dns_pkt.len()),
+            NCMESH_VPN_OK
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while capture.packets.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "C inbound callback did not receive DNS reply"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(capture.packets.lock().unwrap()[0].1, 6);
+
+        // Relay add / remove, relay-only toggle, split-DNS/CGNAT toggles, wake hook
+        let c_relay = CString::new("127.0.0.1:47620").unwrap();
+        assert_eq!(
+            ncmesh_vpn_add_relay(handle, c_relay.as_ptr(), false),
+            NCMESH_VPN_OK
+        );
+        assert_eq!(
+            ncmesh_vpn_remove_relay(handle, c_relay.as_ptr(), false),
+            NCMESH_VPN_OK
+        );
+        assert_eq!(ncmesh_vpn_set_relay_only(handle, true), NCMESH_VPN_OK);
+        assert_eq!(ncmesh_vpn_set_split_dns(handle, false), NCMESH_VPN_OK);
+        assert_eq!(ncmesh_vpn_set_cgnat_ipv4(handle, false), NCMESH_VPN_OK);
+        assert_eq!(ncmesh_vpn_notify_wake(handle), NCMESH_VPN_OK);
+
+        // Diagnostics text check
+        let diag_ptr = ncmesh_vpn_diagnostics_text(handle);
+        assert!(!diag_ptr.is_null());
+        let diag_str = CStr::from_ptr(diag_ptr).to_str().unwrap().to_string();
+        assert!(diag_str.contains("seed: [PRIVATE 0600 — omitted]"));
+        ncmesh_vpn_free_string(diag_ptr);
+
+        // Clear callback before freeing capture & destroying handle
+        assert_eq!(
+            ncmesh_vpn_set_inbound_callback(handle, None, std::ptr::null_mut()),
+            NCMESH_VPN_OK
+        );
+        assert_eq!(ncmesh_vpn_stop(handle), NCMESH_VPN_OK);
+        assert_eq!(ncmesh_vpn_stop(handle), NCMESH_VPN_OK); // idempotent
+        ncmesh_vpn_destroy(handle);
+    }
+}
+
+#[test]
+fn peer_rename_cannot_hijack_existing_peer_or_local_dns_name() {
+    use ncmesh_vpn_core::DnsLookup;
+
+    let settings = VpnSettings::default();
+    let local_id = NodeId([0x01; 48]);
+    let peer_a = NodeId([0xaa; 48]);
+    let peer_b = NodeId([0xbb; 48]);
+    let local = LocalIdentity::from_node_id(
+        local_id,
+        Some("macbook-ds"),
+        "127.0.0.1:51820".parse().unwrap(),
+        &settings,
+    );
+    let mut router = Router::new(local.clone(), settings);
+    router
+        .upsert_peer(peer_a, Some("studio-mac"), None)
+        .unwrap();
+    router.upsert_peer(peer_b, Some("other-box"), None).unwrap();
+
+    // Attempt to rename peer_b to peer_a's name
+    router
+        .upsert_peer(peer_b, Some("studio-mac"), None)
+        .unwrap();
+    assert_eq!(
+        router.lookup_mesh_host("studio-mac").map(|(v6, _)| v6),
+        Some(peer_a.overlay_ipv6()),
+        "peer A's DNS name must not be hijacked by peer B rename"
+    );
+    let b_name = router.peer(&peer_b).unwrap().name.clone();
+    assert!(b_name.starts_with("studio-mac-"));
+    assert_eq!(
+        router.lookup_mesh_host(&b_name).map(|(v6, _)| v6),
+        Some(peer_b.overlay_ipv6())
+    );
+
+    // Attempt to rename peer_b to local node's name
+    router
+        .upsert_peer(peer_b, Some("macbook-ds"), None)
+        .unwrap();
+    assert_eq!(
+        router.lookup_mesh_host("macbook-ds").map(|(v6, _)| v6),
+        Some(local.overlay_ipv6),
+        "local node's DNS name must not be hijacked by peer rename"
+    );
+    let b_name_2 = router.peer(&peer_b).unwrap().name.clone();
+    assert!(b_name_2.starts_with("macbook-ds-"));
+}
+
+#[test]
+fn inbound_callback_clear_waits_for_inflight_callback_completion() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempdir().unwrap();
+    let mut cfg = VpnConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+    cfg.node_name = Some("cb-sync".to_string());
+    let eng = Arc::new(VpnEngine::new(cfg).unwrap());
+    eng.start_blocking().unwrap();
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let cb_finished = Arc::new(AtomicBool::new(false));
+    let cb_finished_clone = Arc::clone(&cb_finished);
+
+    eng.set_inbound_callback(Some(Arc::new(move |_pkt, _af| {
+        let _ = entered_tx.send(());
+        let _ = release_rx.lock().unwrap().recv();
+        cb_finished_clone.store(true, Ordering::SeqCst);
+    })));
+
+    // Trigger inbound callback via local *.mesh split-DNS query
+    let dns_q = build_dns_query(0x3131, "cb-sync.mesh", 28);
+    let dns_pkt = build_ipv6_udp_packet(
+        "fd00::1".parse().unwrap(),
+        "fd00::53".parse().unwrap(),
+        51234,
+        53,
+        &dns_q,
+    );
+    eng.inject_outbound_packet(&dns_pkt).unwrap();
+
+    // Wait deterministically until the worker thread is inside the callback
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("callback did not start");
+
+    let clear_returned = Arc::new(AtomicBool::new(false));
+    let clear_returned_clone = Arc::clone(&clear_returned);
+    let eng_clone = Arc::clone(&eng);
+    let clearer = std::thread::spawn(move || {
+        eng_clone.set_inbound_callback(None);
+        clear_returned_clone.store(true, Ordering::SeqCst);
+    });
+
+    // Release the callback and join the clearer; clearer must not have returned before callback finished.
+    // Give clearer a brief scheduling slice first to contend on the mutex.
+    std::thread::sleep(Duration::from_millis(25));
+    assert!(
+        !clear_returned.load(Ordering::SeqCst),
+        "set_inbound_callback(None) returned while previous callback was still in flight!"
+    );
+
+    release_tx.send(()).unwrap();
+    clearer.join().unwrap();
+    assert!(cb_finished.load(Ordering::SeqCst));
+    assert!(clear_returned.load(Ordering::SeqCst));
+
+    eng.stop_blocking().unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_start_stop_and_relay_only_lifecycle_is_serialized() {
+    let dir = tempdir().unwrap();
+    let mut cfg = VpnConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+    cfg.node_name = Some("lifecycle".to_string());
+    let eng = Arc::new(VpnEngine::new(cfg).unwrap());
+
+    eng.start_async().await.unwrap();
+
+    let e1 = Arc::clone(&eng);
+    let e2 = Arc::clone(&eng);
+    let e3 = Arc::clone(&eng);
+    let e4 = Arc::clone(&eng);
+
+    let (r1, r2, r3, r4) = tokio::join!(
+        async move { e1.set_relay_only_async(true).await },
+        async move { e2.set_relay_only_async(false).await },
+        async move { e3.add_relay_async("127.0.0.1:47620", false).await },
+        async move { e4.stop_async().await },
+    );
+    assert!(r1.is_ok(), "r1={r1:?}");
+    assert!(r2.is_ok(), "r2={r2:?}");
+    assert!(r3.is_ok(), "r3={r3:?}");
+    assert!(r4.is_ok(), "r4={r4:?}");
+
+    // Final stop guarantees engine is completely stopped with zero leaked services
+    eng.stop_async().await.unwrap();
+    let snap = eng.snapshot_json();
+    assert!(
+        snap.contains("\"running\":false"),
+        "expected stopped snapshot: {snap}"
+    );
+}
+
+#[tokio::test]
+async fn desktop_state_persists_atomically_across_restart_without_secrets() {
+    let dir = tempdir().unwrap();
+    let remote_dir = tempdir().unwrap();
+
+    // Generate a real 0.1.5 permanent private URI with ?direct= query params and #studio-mac fragment
+    let mut remote_cfg = VpnConfig::new(remote_dir.path(), "127.0.0.1:0".parse().unwrap());
+    remote_cfg.node_name = Some("studio-mac".to_string());
+    let remote_eng = VpnEngine::new(remote_cfg).unwrap();
+    remote_eng.start_async().await.unwrap();
+    let remote_id = remote_eng.local_identity().unwrap().node_id;
+    let remote_uri = remote_eng.share_uri_async(true, false, true).await.unwrap();
+    remote_eng.stop_async().await.unwrap();
+    drop(remote_eng);
+
+    let raw_private_token = remote_uri
+        .strip_prefix("ncmesh://")
+        .unwrap()
+        .split(['@', '?', '#'])
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(raw_private_token.len() > 100);
+    assert!(remote_uri.contains('?'));
+
+    let removed_default_udp = ncmesh::DEFAULT_RELAY_HOSTS[0];
+    let kept_default_tcp = ncmesh::DEFAULT_TCP_RELAY_HOSTS[0];
+    let local_node_id_first;
+
+    {
+        let mut cfg = VpnConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        cfg.node_name = Some("macbook-pro".to_string());
+        cfg.use_default_relays = true;
+        cfg.relay_only = false;
+        cfg.settings = VpnSettings::default()
+            .with_dns_lookup_timeout(Duration::from_millis(150))
+            .with_relay_probe_timeout(Duration::from_millis(150));
+
+        let eng = VpnEngine::new(cfg).unwrap();
+        eng.start_async().await.unwrap();
+        local_node_id_first = eng.local_identity().unwrap().node_id;
+
+        let paired = eng.pair_uri_async(&remote_uri).await.unwrap();
+        assert_eq!(paired, remote_id);
+        eng.set_peer_exit_allowed("studio-mac", true).unwrap();
+        eng.set_exit_node(Some("studio-mac")).unwrap();
+        eng.set_relay_only_async(true).await.unwrap();
+        eng.set_split_dns(false).unwrap();
+        eng.set_cgnat_ipv4(false).unwrap();
+        eng.add_relay_async("127.0.0.1:47620", false).await.unwrap();
+        eng.add_relay_async("127.0.0.1:4443", true).await.unwrap();
+        eng.remove_relay_async(removed_default_udp, false)
+            .await
+            .unwrap();
+
+        eng.stop_async().await.unwrap();
+    }
+
+    // Verify crash-atomic 0600 file on disk with zero temp leftovers and zero secrets
+    let state_file = dir.path().join("vpn_desktop_state.tsv");
+    let meta = std::fs::symlink_metadata(&state_file).expect("state file must exist");
+    assert!(meta.file_type().is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o600,
+            "persisted desktop state must have 0600 permissions"
+        );
+    }
+    let tmp_leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".vpn_desktop_state.")
+        })
+        .collect();
+    assert!(
+        tmp_leftovers.is_empty(),
+        "leftover staging temp files: {tmp_leftovers:?}"
+    );
+
+    let disk_contents = std::fs::read_to_string(&state_file).unwrap();
+    assert!(
+        !disk_contents.contains(&raw_private_token),
+        "raw private share token leaked into persisted state!"
+    );
+    assert!(
+        !disk_contents.contains('?'),
+        "URI query params must never be persisted!"
+    );
+    assert!(
+        !disk_contents.contains("direct="),
+        "URI query values must never be persisted!"
+    );
+    assert!(
+        !disk_contents.contains("ncmesh://"),
+        "raw URIs must never be persisted!"
+    );
+    assert!(disk_contents.contains(&remote_id.to_string()));
+    assert!(disk_contents.contains("studio-mac"));
+    assert!(disk_contents.contains("127.0.0.1:47620"));
+    assert!(disk_contents.contains("127.0.0.1:4443"));
+
+    // Recreate engine on the same state_dir with default startup flags and verify full restore
+    let mut cfg2 = VpnConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+    cfg2.node_name = Some("macbook-pro".to_string());
+    cfg2.use_default_relays = true;
+    cfg2.relay_only = false;
+    cfg2.settings = VpnSettings::default()
+        .with_dns_lookup_timeout(Duration::from_millis(150))
+        .with_relay_probe_timeout(Duration::from_millis(150));
+
+    let eng2 = VpnEngine::new(cfg2).unwrap();
+    let snap_before_start = eng2.snapshot_json();
+    assert!(snap_before_start.contains(&local_node_id_first.to_string()));
+    assert!(snap_before_start.contains("\"relay_only\":true"));
+    assert!(snap_before_start.contains("\"split_dns_enabled\":false"));
+    assert!(snap_before_start.contains("\"cgnat_ipv4_enabled\":false"));
+    assert!(snap_before_start.contains(&format!("\"exit_node_id\":\"{remote_id}\"")));
+    assert!(snap_before_start.contains("\"name\":\"studio-mac\""));
+    assert!(snap_before_start.contains("\"can_exit\":true"));
+    assert!(snap_before_start.contains("\"is_active_exit\":true"));
+    assert!(snap_before_start.contains("\"addr\":\"127.0.0.1:47620\""));
+    assert!(snap_before_start.contains("\"addr\":\"127.0.0.1:4443\""));
+    assert!(
+        !snap_before_start.contains(&format!(
+            "\"addr\":\"{removed_default_udp}\",\"proto\":\"UDP\""
+        )),
+        "removed default UDP relay must stay removed across restart:\n{snap_before_start}"
+    );
+    assert!(
+        snap_before_start.contains(&format!(
+            "\"addr\":\"{kept_default_tcp}\",\"proto\":\"TCP\""
+        )),
+        "non-removed default TCP relay must still be present:\n{snap_before_start}"
+    );
+
+    // Start eng2 and confirm restored peer metadata survives MeshService sync
+    eng2.start_async().await.unwrap();
+    let snap_after_start = eng2.snapshot_json();
+    assert!(snap_after_start.contains("\"name\":\"studio-mac\""));
+    assert!(snap_after_start.contains("\"can_exit\":true"));
+    assert!(snap_after_start.contains(&format!("\"exit_node_id\":\"{remote_id}\"")));
+    assert!(snap_after_start.contains("\"relay_only\":true"));
+    eng2.stop_async().await.unwrap();
+}
+
+#[test]
+fn persisted_state_rejects_symlinks_and_corrupt_files_gracefully() {
+    // 1. Corrupt / future schema version file is ignored cleanly without failing VpnEngine::new
+    let corrupt_dir = tempdir().unwrap();
+    std::fs::write(
+        corrupt_dir.path().join("vpn_desktop_state.tsv"),
+        "version\t999\nsetting\trelay_only\t1\n",
+    )
+    .unwrap();
+    let cfg = VpnConfig::new(corrupt_dir.path(), "127.0.0.1:0".parse().unwrap());
+    let eng = VpnEngine::new(cfg).unwrap();
+    let snap = eng.snapshot_json();
+    assert!(snap.contains("\"relay_only\":false"));
+
+    // 2. Symlink at vpn_desktop_state.tsv is refused for both reads and writes
+    #[cfg(unix)]
+    {
+        let sym_dir = tempdir().unwrap();
+        let target_dir = tempdir().unwrap();
+        let target_file = target_dir.path().join("untouched.txt");
+        std::fs::write(&target_file, "DO_NOT_OVERWRITE").unwrap();
+        std::os::unix::fs::symlink(&target_file, sym_dir.path().join("vpn_desktop_state.tsv"))
+            .unwrap();
+
+        let cfg_sym = VpnConfig::new(sym_dir.path(), "127.0.0.1:0".parse().unwrap());
+        let eng_sym = VpnEngine::new(cfg_sym).unwrap();
+        eng_sym.set_split_dns(false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&target_file).unwrap(),
+            "DO_NOT_OVERWRITE",
+            "symlink target must never be overwritten"
+        );
+    }
+}
+
+#[tokio::test]
+async fn background_relay_dns_resolves_hosts_probes_tcp_and_never_blocks_start() {
+    let dir = tempdir().unwrap();
+
+    // Local TCP listener acting as a reachable relay on localhost:<port>
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_port = listener.local_addr().unwrap().port();
+    let accept_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
+
+    let mut cfg = VpnConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+    cfg.node_name = Some("dns-probe".to_string());
+    cfg.use_default_relays = false;
+    cfg.settings = VpnSettings::default()
+        .with_dns_refresh_interval(Duration::from_secs(30))
+        .with_dns_lookup_timeout(Duration::from_millis(500))
+        .with_relay_probe_timeout(Duration::from_millis(500));
+
+    let eng = VpnEngine::new(cfg).unwrap();
+    let tcp_host = format!("localhost:{tcp_port}");
+    let bad_host = "nonexistent-relay.invalid:443";
+
+    eng.add_relay_async(&tcp_host, true).await.unwrap();
+    eng.add_relay_async(bad_host, false).await.unwrap();
+
+    // start_async() must return promptly and never block on DNS resolution
+    let start_t0 = Instant::now();
+    eng.start_async().await.unwrap();
+    assert!(
+        start_t0.elapsed() < Duration::from_secs(2),
+        "start_async() must not block on relay DNS"
+    );
+
+    // Wait for background DNS/probe task to resolve both relays
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let final_snap = loop {
+        let snap = eng.snapshot_json();
+        let still_resolving = snap.contains("\"ips\":\"Resolving…\"");
+        let saw_localhost_ip = snap.contains("127.0.0.1") || snap.contains("::1");
+        let saw_bad_unresolvable =
+            snap.contains("\"ips\":\"Unresolvable\"") || snap.contains("\"ips\":\"DNS timeout\"");
+        if !still_resolving && saw_localhost_ip && saw_bad_unresolvable {
+            break snap;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "background relay DNS task did not complete in time:\n{snap}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    assert!(
+        !final_snap.contains("\"ips\":\"DNS\""),
+        "relay ips must not stay static 'DNS':\n{final_snap}"
+    );
+    assert!(
+        final_snap.contains("Operator · DNS Pool ("),
+        "resolved hostname relay should report resolved IP count:\n{final_snap}"
+    );
+    assert!(
+        final_snap.contains("\"status\":\"healthy\""),
+        "reachable localhost TCP relay should report healthy:\n{final_snap}"
+    );
+    assert!(
+        final_snap.contains("\"status\":\"degraded\""),
+        "unresolvable relay should report degraded:\n{final_snap}"
+    );
+    assert!(
+        final_snap.contains("\"in_flight_queries\":0"),
+        "in_flight_queries should return to 0 after pass:\n{final_snap}"
+    );
+
+    let diag = eng.diagnostics_text();
+    assert!(
+        diag.contains(&tcp_host),
+        "diagnostics missing TCP relay:\n{diag}"
+    );
+    assert!(
+        diag.contains(bad_host),
+        "diagnostics missing bad relay:\n{diag}"
+    );
+
+    eng.stop_async().await.unwrap();
+    accept_task.abort();
+}
+
+#[tokio::test]
+async fn add_relay_normalizes_bare_hosts_schemes_and_restores_defaults_via_engine_and_ffi() {
+    let dir = tempdir().unwrap();
+    let mut cfg = VpnConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+    cfg.node_name = Some("relay-norm".to_string());
+    cfg.use_default_relays = true;
+    cfg.settings = VpnSettings::default()
+        .with_dns_lookup_timeout(Duration::from_millis(100))
+        .with_relay_probe_timeout(Duration::from_millis(100));
+
+    let eng = VpnEngine::new(cfg).unwrap();
+
+    // 1. Bare hostname defaults to :443 for both UDP and TCP in ncmesh 0.1.5.
+    eng.add_relay_async("  relay-custom.normacore.dev ", false)
+        .await
+        .unwrap();
+    eng.add_relay_async("relay-custom.normacore.dev", true)
+        .await
+        .unwrap();
+
+    // 2. Explicit tcp:// and udp:// schemes override the is_tcp dropdown cleanly.
+    eng.add_relay_async("tcp://edge.normacore.dev", false)
+        .await
+        .unwrap();
+    eng.add_relay_async("udp://edge.normacore.dev", true)
+        .await
+        .unwrap();
+
+    // 3. Bare IPv4 and IPv6 literals get default ports (IPv6 TCP works on IPv4 UDP listener).
+    eng.add_relay_async("157.230.241.17", false).await.unwrap();
+    eng.add_relay_async("2001:db8::1", true).await.unwrap();
+
+    // 4. Malformed endpoints still return InvalidArgument.
+    assert!(matches!(
+        eng.add_relay_async("http://mesh.normacore.dev", false)
+            .await,
+        Err(ncmesh_vpn_core::VpnError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        eng.add_relay_async("mesh.normacore.dev:0", false).await,
+        Err(ncmesh_vpn_core::VpnError::InvalidArgument(_))
+    ));
+
+    let snap = eng.snapshot_json();
+    assert!(
+        snap.contains("\"addr\":\"relay-custom.normacore.dev:443\",\"proto\":\"UDP\""),
+        "expected bare UDP host normalized to :443:\n{snap}"
+    );
+    assert!(
+        snap.contains("\"addr\":\"relay-custom.normacore.dev:443\",\"proto\":\"TCP\""),
+        "expected bare TCP host normalized to :443:\n{snap}"
+    );
+    assert!(
+        snap.contains("\"addr\":\"edge.normacore.dev:443\",\"proto\":\"TCP\""),
+        "expected tcp:// scheme to add TCP :443:\n{snap}"
+    );
+    assert!(
+        snap.contains("\"addr\":\"edge.normacore.dev:443\",\"proto\":\"UDP\""),
+        "expected udp:// scheme to add UDP :443:\n{snap}"
+    );
+    assert!(
+        snap.contains("\"addr\":\"157.230.241.17:443\",\"proto\":\"UDP\""),
+        "expected bare IPv4 normalized to :443:\n{snap}"
+    );
+    assert!(
+        snap.contains("\"addr\":\"[2001:db8::1]:443\",\"proto\":\"TCP\""),
+        "expected bare IPv6 normalized to [ip]:443:\n{snap}"
+    );
+
+    // 5. Remove all default relays, then restore defaults and verify persistence across restart.
+    for &h in ncmesh::DEFAULT_RELAY_HOSTS {
+        eng.remove_relay_async(h, false).await.unwrap();
+    }
+    for &h in ncmesh::DEFAULT_TCP_RELAY_HOSTS {
+        eng.remove_relay_async(h, true).await.unwrap();
+    }
+    let after_remove = eng.snapshot_json();
+    for &h in ncmesh::DEFAULT_RELAY_HOSTS {
+        assert!(
+            !after_remove.contains(&format!("\"addr\":\"{h}\",\"proto\":\"UDP\"")),
+            "default UDP relay {h} should be removed:\n{after_remove}"
+        );
+    }
+    for &h in ncmesh::DEFAULT_TCP_RELAY_HOSTS {
+        assert!(
+            !after_remove.contains(&format!("\"addr\":\"{h}\",\"proto\":\"TCP\"")),
+            "default TCP relay {h} should be removed:\n{after_remove}"
+        );
+    }
+
+    eng.restore_default_relays_async().await.unwrap();
+    let after_restore = eng.snapshot_json();
+    for &h in ncmesh::DEFAULT_RELAY_HOSTS {
+        assert!(
+            after_restore.contains(&format!("\"addr\":\"{h}\",\"proto\":\"UDP\"")),
+            "default UDP relay {h} should be restored:\n{after_restore}"
+        );
+    }
+    for &h in ncmesh::DEFAULT_TCP_RELAY_HOSTS {
+        assert!(
+            after_restore.contains(&format!("\"addr\":\"{h}\",\"proto\":\"TCP\"")),
+            "default TCP relay {h} should be restored:\n{after_restore}"
+        );
+    }
+    // Custom relays are preserved alongside restored defaults.
+    assert!(after_restore.contains("\"addr\":\"relay-custom.normacore.dev:443\""));
+}
+
+#[test]
+fn c_ffi_bare_relay_normalization_and_restore_default_relays() {
+    use ncmesh_vpn_core::ffi;
+
+    let dir = tempdir().unwrap();
+    let state_dir_c = CString::new(dir.path().to_str().unwrap()).unwrap();
+    let listen_c = CString::new("127.0.0.1:0").unwrap();
+    let handle = unsafe {
+        ffi::ncmesh_vpn_create(
+            state_dir_c.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            listen_c.as_ptr(),
+            true,
+            false,
+        )
+    };
+    assert!(!handle.is_null());
+
+    // Bare hostname and scheme override via FFI.
+    let bare_c = CString::new("custom.normacore.dev").unwrap();
+    assert_eq!(
+        unsafe { ffi::ncmesh_vpn_add_relay(handle, bare_c.as_ptr(), false) },
+        ffi::NCMESH_VPN_OK
+    );
+    let tcp_scheme_c = CString::new("tcp://custom.normacore.dev").unwrap();
+    assert_eq!(
+        unsafe { ffi::ncmesh_vpn_add_relay(handle, tcp_scheme_c.as_ptr(), false) },
+        ffi::NCMESH_VPN_OK
+    );
+
+    // Remove a default relay via FFI, then restore via ncmesh_vpn_restore_default_relays.
+    let first_default_c = CString::new(ncmesh::DEFAULT_RELAY_HOSTS[0]).unwrap();
+    assert_eq!(
+        unsafe { ffi::ncmesh_vpn_remove_relay(handle, first_default_c.as_ptr(), false) },
+        ffi::NCMESH_VPN_OK
+    );
+    assert_eq!(
+        unsafe { ffi::ncmesh_vpn_restore_default_relays(handle) },
+        ffi::NCMESH_VPN_OK
+    );
+    assert_eq!(
+        unsafe { ffi::ncmesh_vpn_restore_default_relays(std::ptr::null_mut()) },
+        ffi::NCMESH_VPN_ERR_INVALID_ARG
+    );
+
+    let snap_ptr = unsafe { ffi::ncmesh_vpn_snapshot_json(handle) };
+    assert!(!snap_ptr.is_null());
+    let ffi_snap = unsafe { std::ffi::CStr::from_ptr(snap_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { ffi::ncmesh_vpn_free_string(snap_ptr) };
+
+    assert!(ffi_snap.contains("\"addr\":\"custom.normacore.dev:443\",\"proto\":\"UDP\""));
+    assert!(ffi_snap.contains("\"addr\":\"custom.normacore.dev:443\",\"proto\":\"TCP\""));
+    assert!(ffi_snap.contains(&format!(
+        "\"addr\":\"{}\",\"proto\":\"UDP\"",
+        ncmesh::DEFAULT_RELAY_HOSTS[0]
+    )));
+    assert!(ffi_snap.contains(&format!(
+        "\"addr\":\"{}\",\"proto\":\"TCP\"",
+        ncmesh::DEFAULT_TCP_RELAY_HOSTS[0]
+    )));
+
+    unsafe { ffi::ncmesh_vpn_destroy(handle) };
+}
+
+#[tokio::test]
+async fn dual_stack_listener_accepts_ipv4_and_ipv6_udp_relays_and_ignores_obsolete_removed_defaults()
+ {
+    let dir = tempdir().unwrap();
+
+    // Seed an obsolete 0.1.3 removed_default_relays entry on disk to verify 0.1.5 migration ignores it.
+    std::fs::write(
+        dir.path().join("vpn_desktop_state.tsv"),
+        "version\t1\nrelay_removed\tudp\trelay1.mesh.normacore.dev:47610\nrelay_removed\tudp\trelay2.mesh.normacore.dev:47610\n",
+    )
+    .unwrap();
+
+    let mut cfg = VpnConfig::new(dir.path(), "[::]:0".parse().unwrap());
+    cfg.use_default_relays = true;
+    let eng = VpnEngine::new(cfg).unwrap();
+
+    // Dual-stack `[::]:0` must accept BOTH IPv4 and IPv6 literal UDP relays.
+    eng.add_relay_async("157.230.241.17:443", false)
+        .await
+        .unwrap();
+    eng.add_relay_async("[2001:db8::1]:443", false)
+        .await
+        .unwrap();
+
+    let snap = eng.snapshot_json();
+    assert!(snap.contains("\"addr\":\"mesh.normacore.dev:443\",\"proto\":\"UDP\""));
+    assert!(snap.contains("\"addr\":\"mesh.normacore.dev:443\",\"proto\":\"TCP\""));
+    assert!(snap.contains("\"addr\":\"157.230.241.17:443\",\"proto\":\"UDP\""));
+    assert!(snap.contains("\"addr\":\"[2001:db8::1]:443\",\"proto\":\"UDP\""));
+
+    // Obsolete 0.1.3 relay1/relay2 entries must not be carried over after saving state.
+    let disk = std::fs::read_to_string(dir.path().join("vpn_desktop_state.tsv")).unwrap();
+    assert!(!disk.contains("relay1.mesh.normacore.dev"));
+    assert!(!disk.contains("relay2.mesh.normacore.dev"));
+}
+
+#[tokio::test]
+async fn non_ip_application_payload_drops_safely_without_counting_as_spoof() {
+    use ncmesh::service::{MeshService, MeshServiceConfig};
+
+    let dir_vpn = tempdir().unwrap();
+    let dir_app = tempdir().unwrap();
+
+    let mut vpn_cfg = VpnConfig::new(dir_vpn.path(), "127.0.0.1:0".parse().unwrap());
+    vpn_cfg.node_name = Some("vpn-host".to_string());
+    vpn_cfg.settings = VpnSettings::default().with_status_poll_interval(Duration::from_millis(50));
+    vpn_cfg.address_space_override = Some(AddressSpacePlan::canonical());
+    let vpn = VpnEngine::new(vpn_cfg).unwrap();
+
+    let (rx_tx, mut rx_rx) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, u8)>();
+    vpn.set_inbound_callback(Some(Arc::new(move |pkt, af| {
+        let _ = rx_tx.send((pkt.to_vec(), af));
+    })));
+    vpn.start_async().await.unwrap();
+
+    let vpn_id = vpn.local_identity().unwrap();
+    let vpn_uri = vpn.share_uri_async(true, false, true).await.unwrap();
+    let vpn_mesh_addr = MeshAddress::parse(&vpn_uri).unwrap();
+
+    // Start a raw ncmesh MeshService peer (simulating a browser WebRTC / chat peer sending non-IP datagrams).
+    let mut app_cfg = MeshServiceConfig::new(dir_app.path(), "127.0.0.1:0".parse().unwrap());
+    app_cfg.node_name = Some("browser-chat".to_string());
+    app_cfg.peer_addresses = vec![vpn_mesh_addr];
+    let (app_handle, app_events, app_task) = MeshService::start(app_cfg).await.unwrap();
+    let app_id = app_handle.local_node_id();
+
+    // Wait for mutual connection
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if vpn.snapshot_json().contains("\"peers_online\":1") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "raw peer failed to connect to VpnEngine"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 1. Send non-IP chat payloads: "hello" (first byte 0x68 -> nibble 6, truncated) and "ping" (nibble 7).
+    app_handle
+        .send_message(vpn_id.node_id, b"hello".to_vec())
+        .await
+        .unwrap();
+    app_handle
+        .send_message(vpn_id.node_id, b"ping".to_vec())
+        .await
+        .unwrap();
+
+    // 2. Send an authentic L3 IPv6 packet as a barrier proving the earlier datagrams were processed & dropped.
+    let valid_pkt = build_ipv6_udp_packet(
+        app_id.overlay_ipv6(),
+        vpn_id.overlay_ipv6,
+        40000,
+        40001,
+        b"ok-l3",
+    );
+    app_handle
+        .send_message(vpn_id.node_id, valid_pkt.clone())
+        .await
+        .unwrap();
+
+    let (got, af) = tokio::time::timeout(Duration::from_secs(3), rx_rx.recv())
+        .await
+        .expect("VPN did not receive authentic L3 barrier packet")
+        .expect("inbound channel closed");
+    assert_eq!(af, 6);
+    assert_eq!(
+        got, valid_pkt,
+        "non-IP payloads must never reach the L3 tunnel callback"
+    );
+
+    let snap_after_chat = vpn.snapshot_json();
+    assert!(
+        snap_after_chat.contains("\"spoof_drops_total\":0"),
+        "non-IP datagrams must NOT increment spoof_drops_total:\n{snap_after_chat}"
+    );
+    let diag_after_chat = vpn.diagnostics_text();
+    assert!(
+        diag_after_chat.contains("non_ip_drops=2"),
+        "expected non_ip_drops=2 in diagnostics:\n{diag_after_chat}"
+    );
+    assert!(
+        diag_after_chat.contains("Ignored non-IP datagram"),
+        "expected single non-IP notice in diagnostics:\n{diag_after_chat}"
+    );
+
+    // 3. Now send an actual spoofed IPv6 packet (wrong src_ip) and verify strict anti-spoof STILL drops & counts it!
+    let spoof_pkt = build_ipv6_udp_packet(
+        "fd00:dead:beef::1".parse().unwrap(),
+        vpn_id.overlay_ipv6,
+        40002,
+        40003,
+        b"spoof",
+    );
+    app_handle
+        .send_message(vpn_id.node_id, spoof_pkt)
+        .await
+        .unwrap();
+    let barrier2 = build_ipv6_udp_packet(
+        app_id.overlay_ipv6(),
+        vpn_id.overlay_ipv6,
+        40004,
+        40005,
+        b"ok-l3-2",
+    );
+    app_handle
+        .send_message(vpn_id.node_id, barrier2.clone())
+        .await
+        .unwrap();
+
+    let (got2, _) = tokio::time::timeout(Duration::from_secs(3), rx_rx.recv())
+        .await
+        .expect("VPN did not receive 2nd L3 barrier packet")
+        .expect("inbound channel closed");
+    assert_eq!(
+        got2, barrier2,
+        "spoofed IPv6 packet must never reach tunnel callback"
+    );
+
+    let snap_after_spoof = vpn.snapshot_json();
+    assert!(
+        snap_after_spoof.contains("\"spoof_drops_total\":1"),
+        "spoofed IPv6 packet MUST increment spoof_drops_total to 1:\n{snap_after_spoof}"
+    );
+
+    drop(app_events);
+    app_handle.shutdown().await;
+    let _ = app_task.await;
+    vpn.stop_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_loopback_tracks_per_peer_counters_records_tx_drops_and_diagnostics() {
+    use ncmesh::service::{MeshEvent, MeshService, MeshServiceConfig};
+
+    let dir_vpn = tempdir().unwrap();
+    let dir_app = tempdir().unwrap();
+
+    let mut vpn_cfg = VpnConfig::new(dir_vpn.path(), "127.0.0.1:0".parse().unwrap());
+    vpn_cfg.node_name = Some("stats-vpn".to_string());
+    vpn_cfg.settings = VpnSettings::default()
+        .with_status_poll_interval(Duration::from_millis(50))
+        .with_tx_queue_capacity(1);
+    vpn_cfg.address_space_override = Some(AddressSpacePlan::canonical());
+    let vpn = VpnEngine::new(vpn_cfg).unwrap();
+
+    let (rx_tx, mut rx_rx) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, u8)>();
+    vpn.set_inbound_callback(Some(Arc::new(move |pkt, af| {
+        let _ = rx_tx.send((pkt.to_vec(), af));
+    })));
+    vpn.start_async().await.unwrap();
+
+    let vpn_id = vpn.local_identity().unwrap();
+    let vpn_uri = vpn.share_uri_async(true, false, true).await.unwrap();
+    let vpn_mesh_addr = MeshAddress::parse(&vpn_uri).unwrap();
+
+    let mut app_cfg = MeshServiceConfig::new(dir_app.path(), "127.0.0.1:0".parse().unwrap());
+    app_cfg.node_name = Some("stats-peer".to_string());
+    app_cfg.peer_addresses = vec![vpn_mesh_addr];
+    let (app_handle, mut app_events, app_task) = MeshService::start(app_cfg).await.unwrap();
+    let app_id = app_handle.local_node_id();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let snap = vpn.snapshot_json();
+        if snap.contains("\"peers_online\":1") && snap.contains("\"reconnects_total\":1") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "peer failed to connect in loopback:\n{snap}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 1. Send 2 non-IP browser-style payloads, 1 spoofed IPv6, and 1 valid L3 IPv6 barrier.
+    let chat_a = b"hello".to_vec();
+    let chat_b = vec![b'E'; 1024];
+    let spoof_pkt = build_ipv6_udp_packet(
+        "fd00:dead:beef::1".parse().unwrap(),
+        vpn_id.overlay_ipv6,
+        41000,
+        41001,
+        b"spoof",
+    );
+    let valid_rx_pkt = build_ipv6_udp_packet(
+        app_id.overlay_ipv6(),
+        vpn_id.overlay_ipv6,
+        41002,
+        41003,
+        b"valid-l3-rx",
+    );
+
+    app_handle
+        .send_message(vpn_id.node_id, chat_a.clone())
+        .await
+        .unwrap();
+    app_handle
+        .send_message(vpn_id.node_id, chat_b.clone())
+        .await
+        .unwrap();
+    app_handle
+        .send_message(vpn_id.node_id, spoof_pkt.clone())
+        .await
+        .unwrap();
+    app_handle
+        .send_message(vpn_id.node_id, valid_rx_pkt.clone())
+        .await
+        .unwrap();
+
+    let (got_in, got_af) = tokio::time::timeout(Duration::from_secs(3), rx_rx.recv())
+        .await
+        .expect("timed out waiting for valid L3 inbound packet")
+        .expect("inbound channel closed");
+    assert_eq!(got_af, 6);
+    assert_eq!(got_in, valid_rx_pkt);
+
+    // 2. Send 1 valid L3 IPv6 packet outbound from vpn -> app and wait for delivery on app_events.
+    let valid_tx_pkt = build_ipv6_udp_packet(
+        vpn_id.overlay_ipv6,
+        app_id.overlay_ipv6(),
+        42000,
+        42001,
+        b"valid-l3-tx",
+    );
+    vpn.inject_outbound_packet(&valid_tx_pkt).unwrap();
+
+    let tx_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let remaining = tx_deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "app did not receive outbound L3 packet"
+        );
+        match tokio::time::timeout(remaining, app_events.recv()).await {
+            Ok(Some(MeshEvent::MessageReceived { payload, .. })) if payload == valid_tx_pkt => {
+                break;
+            }
+            Ok(Some(_)) => continue,
+            other => panic!("unexpected app_events result: {other:?}"),
+        }
+    }
+
+    let expected_raw_bytes =
+        (chat_a.len() + chat_b.len() + spoof_pkt.len() + valid_rx_pkt.len()) as u64;
+    let snap = vpn.snapshot_json();
+    for expected in [
+        "\"rx_messages\":4",
+        &format!("\"rx_raw_bytes\":{expected_raw_bytes}"),
+        "\"rx_packets\":1",
+        &format!("\"rx_bytes\":{}", valid_rx_pkt.len()),
+        "\"tx_packets\":1",
+        &format!("\"tx_bytes\":{}", valid_tx_pkt.len()),
+        "\"non_ip_drops\":2",
+        "\"spoof_drops\":1",
+        "\"tx_drops\":0",
+        "\"reconnects_total\":1",
+        "\"hop_count\":0",
+        "\"client_transport\":\"direct\"",
+    ] {
+        assert!(
+            snap.contains(expected),
+            "expected `{expected}` in live loopback snapshot:\n{snap}"
+        );
+    }
+    assert!(
+        !snap.contains("\"last_rx_age_sec\":null"),
+        "last_rx_age_sec must be non-null after rx:\n{snap}"
+    );
+    assert!(
+        !snap.contains("\"last_tx_age_sec\":null"),
+        "last_tx_age_sec must be non-null after tx:\n{snap}"
+    );
+    assert!(
+        !snap.contains("\"last_record_seq\":null") && !snap.contains("\"last_record_num\":null"),
+        "last_record_seq/num must be populated from live MeshEvent::MessageReceived:\n{snap}"
+    );
+
+    let diag = vpn.diagnostics_text();
+    for expected in [
+        "rx_pkts=1",
+        "tx_pkts=1",
+        "rx_msgs=4",
+        "migrations=0",
+        "rekeys=",
+        "spoof_drops=1",
+        "non_ip_drops=2",
+    ] {
+        assert!(
+            diag.contains(expected),
+            "expected `{expected}` in diagnostics:\n{diag}"
+        );
+    }
+
+    // 3. Pair an offline unreachable peer and send packets to verify per-peer tx_drops increments.
+    let offline_dir = tempdir().unwrap();
+    let mut offline_cfg = VpnConfig::new(offline_dir.path(), "127.0.0.1:0".parse().unwrap());
+    offline_cfg.address_space_override = Some(AddressSpacePlan::canonical());
+    let offline_eng = VpnEngine::new(offline_cfg).unwrap();
+    offline_eng.start_async().await.unwrap();
+    let offline_uri = offline_eng
+        .share_uri_async(true, false, false)
+        .await
+        .unwrap();
+    let offline_v6 = offline_eng.local_identity().unwrap().overlay_ipv6;
+    offline_eng.stop_async().await.unwrap();
+
+    vpn.pair_uri_async(&offline_uri).await.unwrap();
+    let drop_pkt = build_ipv6_udp_packet(vpn_id.overlay_ipv6, offline_v6, 43000, 43001, b"drop-me");
+    for _ in 0..8 {
+        let _ = vpn.inject_outbound_packet(&drop_pkt);
+    }
+    let drop_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let s = vpn.snapshot_json();
+        if !s.contains("\"tx_drops\":0,\"session_uptime_sec\":0,\"last_rx_age_sec\":null,\"last_tx_age_sec\":null")
+            && s.contains("\"tx_drops\":")
+        {
+            // Confirm at least one peer has non-zero tx_drops.
+            let has_nonzero_tx_drop = s
+                .split("\"tx_drops\":")
+                .skip(1)
+                .any(|rest| rest.chars().next().is_some_and(|c| c != '0'));
+            if has_nonzero_tx_drop {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < drop_deadline,
+            "expected per-peer tx_drops > 0 for unreachable peer:\n{s}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 4. Stopping resets session_uptime_sec to 0.
+    vpn.stop_async().await.unwrap();
+    let stopped_snap = vpn.snapshot_json();
+    assert!(
+        stopped_snap.contains("\"session_uptime_sec\":0"),
+        "expected session_uptime_sec=0 when stopped:\n{stopped_snap}"
+    );
+
+    drop(app_events);
+    app_handle.shutdown().await;
+    let _ = app_task.await;
+}
+
+#[test]
+fn exit_node_routing_never_leaks_overlay_ipv6_or_cgnat_ipv4_destinations() {
+    let settings = VpnSettings::default();
+    let local_id = NodeId([0x11; 48]);
+    let exit_id = NodeId([0x22; 48]);
+    let local = LocalIdentity::from_node_id(
+        local_id,
+        Some("client-mac"),
+        "127.0.0.1:51820".parse().unwrap(),
+        &settings,
+    );
+    let mut router = Router::new(local, settings.clone());
+    router.upsert_peer(exit_id, Some("exit-box"), None).unwrap();
+    assert!(router.set_peer_exit_allowed(exit_id, true));
+    router.set_active_exit_node(Some(exit_id)).unwrap();
+
+    // Public Internet IPs route through the authorized Exit Node.
+    assert_eq!(
+        router.resolve_outbound(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), true),
+        OutboundRoute::ExitNode(exit_id)
+    );
+    assert_eq!(
+        router.resolve_outbound(IpAddr::V6("2606:4700:4700::1111".parse().unwrap()), true),
+        OutboundRoute::ExitNode(exit_id)
+    );
+
+    // Unknown overlay fd00::/8 and 100.64.0.0/10 (including local split-DNS servers) MUST Drop!
+    for forbidden_dst in [
+        IpAddr::V6(settings.dns().server_ipv6()),
+        IpAddr::V6("fd00:dead:beef::99".parse().unwrap()),
+        IpAddr::V4(settings.dns().server_ipv4()),
+        IpAddr::V4(Ipv4Addr::new(100, 64, 99, 99)),
+        IpAddr::V4(Ipv4Addr::new(100, 127, 255, 254)),
+    ] {
+        assert_eq!(
+            router.resolve_outbound(forbidden_dst, true),
+            OutboundRoute::Drop,
+            "overlay destination {forbidden_dst} must NEVER leak to exit node"
+        );
+        assert_eq!(
+            router.resolve_outbound(forbidden_dst, false),
+            OutboundRoute::Drop,
+            "overlay destination {forbidden_dst} must NEVER leak to exit node when CGNAT disabled"
+        );
+    }
+}
+
+#[test]
+fn router_rename_and_remove_peer_enforce_uniqueness_and_cleanup_all_indices() {
+    let settings = VpnSettings::default();
+    let local = LocalIdentity::from_node_id(
+        NodeId([0x01; 48]),
+        Some("macbook"),
+        "127.0.0.1:51820".parse().unwrap(),
+        &settings,
+    );
+    let mut router = Router::new(local, settings.clone());
+    let id_a = NodeId([0x0a; 48]);
+    let id_b = NodeId([0x0b; 48]);
+    let a_v6 = id_a.overlay_ipv6();
+    let a_v4 = router
+        .upsert_peer(id_a, Some("alpha"), None)
+        .unwrap()
+        .cgnat_ipv4;
+    router.upsert_peer(id_b, Some("beta"), None).unwrap();
+
+    // Rename alpha -> studio (clean)
+    let (nid, old_name, new_name) = router.rename_peer("alpha", "  Studio.mesh ").unwrap();
+    assert_eq!(nid, id_a);
+    assert_eq!(old_name, "alpha");
+    assert_eq!(new_name, "studio");
+    assert_eq!(router.find_peer_id("alpha"), None);
+    assert_eq!(router.find_peer_id("studio"), Some(id_a));
+
+    // Rename beta -> studio collides with id_a -> deterministic suffix with short_id
+    let (_, _, disambiguated) = router.rename_peer("beta", "studio").unwrap();
+    assert!(
+        disambiguated.starts_with("studio-"),
+        "expected collision-safe disambiguated name, got {disambiguated}"
+    );
+    assert_eq!(router.find_peer_id(&disambiguated), Some(id_b));
+
+    // Rename to empty/punctuation-only rejected
+    assert!(router.rename_peer("studio", "   ---   ").is_err());
+
+    // Authorize id_a as active exit, then remove it -> active_exit_node & all indices cleared
+    assert!(router.set_peer_exit_allowed(id_a, true));
+    router.set_active_exit_node(Some(id_a)).unwrap();
+    let removed = router.remove_peer("studio").expect("expected removed peer");
+    assert_eq!(removed.node_id, id_a);
+    assert_eq!(router.active_exit_node(), None);
+    assert!(router.peer(&id_a).is_none());
+    assert_eq!(router.find_peer_id("studio"), None);
+    assert_eq!(
+        router.resolve_outbound(IpAddr::V6(a_v6), true),
+        OutboundRoute::Drop
+    );
+    assert_eq!(
+        router.resolve_outbound(IpAddr::V4(a_v4), true),
+        OutboundRoute::Drop
+    );
+    assert_eq!(router.peer_count(), 1);
+}
+
+#[tokio::test]
+async fn live_two_node_ping_rename_remove_preserves_seq_floor_and_hydrates_saved_names() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+
+    let mut cfg_a = VpnConfig::new(dir_a.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_a.node_name = Some("ping-alpha".to_string());
+    cfg_a.settings = VpnSettings::default().with_status_poll_interval(Duration::from_millis(50));
+
+    let mut cfg_b = VpnConfig::new(dir_b.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_b.node_name = Some("ping-beta".to_string());
+    cfg_b.settings = VpnSettings::default().with_status_poll_interval(Duration::from_millis(50));
+
+    let eng_a = VpnEngine::new(cfg_a.clone()).unwrap();
+    let eng_b = VpnEngine::new(cfg_b).unwrap();
+
+    eng_a.start_async().await.unwrap();
+    eng_b.start_async().await.unwrap();
+
+    let b_id = eng_b.local_identity().unwrap().node_id;
+    let b_uri = eng_b.share_uri_async(true, false, true).await.unwrap();
+    eng_a.pair_uri_async(&b_uri).await.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if eng_a.snapshot_json().contains("\"peers_online\":1")
+            && eng_b.snapshot_json().contains("\"peers_online\":1")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "peers failed to connect");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 1. Authenticated E2E live ping -> auto-pong populates last_ping_rtt_ms with 0 spoof/non-IP drops!
+    let _nonce = eng_a.ping_peer_async(&b_id.to_string()).await.unwrap();
+    let ping_deadline = Instant::now() + Duration::from_secs(5);
+    let snap_after_ping = loop {
+        let s = eng_a.snapshot_json();
+        if !s.contains("\"last_ping_rtt_ms\":null") && s.contains("Ping reply (") {
+            break s;
+        }
+        assert!(
+            Instant::now() < ping_deadline,
+            "did not observe live diagnostic pong RTT in snapshot:\n{s}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(snap_after_ping.contains("\"spoof_drops_total\":0"));
+    assert!(snap_after_ping.contains("\"non_ip_drops_total\":0"));
+    assert!(snap_after_ping.contains("\"rekey_in_sec\":null"));
+    assert!(snap_after_ping.contains("\"underlay_excluded_ips\":["));
+
+    // Also confirm responder B did NOT count A's ping as a spoof or non-IP drop.
+    let snap_b = eng_b.snapshot_json();
+    assert!(snap_b.contains("\"spoof_drops_total\":0"));
+    assert!(snap_b.contains("\"non_ip_drops_total\":0"));
+
+    // 2. Rename peer live without restart, verify snapshot & persisted TSV.
+    let new_name = eng_a.rename_peer(&b_id.to_string(), "studio-east").unwrap();
+    assert_eq!(new_name, "studio-east");
+    let snap_renamed = eng_a.snapshot_json();
+    assert!(snap_renamed.contains("\"name\":\"studio-east\""));
+    assert!(snap_renamed.contains("\"fqdn\":\"studio-east.mesh\""));
+
+    // 3. Seed synthetic .seq and .floor markers if not already created, verify remove_peer deletes
+    // ONLY .contact and .meta while strictly preserving .seq and .floor!
+    let peers_dir = dir_a.path().join("peers");
+    let pid_hex = b_id.to_string();
+    let contact_path = peers_dir.join(format!("{pid_hex}.contact"));
+    let meta_path = peers_dir.join(format!("{pid_hex}.meta"));
+    let seq_path = peers_dir.join(format!("{pid_hex}.seq"));
+    let floor_path = peers_dir.join(format!("{pid_hex}.floor"));
+    assert!(contact_path.exists(), "expected DurableStore .contact file");
+    // Depending on NodeId tie-break, eng_a may be initiator (.seq) or responder (.floor).
+    // Ensure both exist on disk so we assert remove_peer preserves BOTH .seq and .floor.
+    if !seq_path.exists() {
+        std::fs::write(&seq_path, 7u64.to_be_bytes()).unwrap();
+    }
+    if !floor_path.exists() {
+        std::fs::write(&floor_path, 42u64.to_be_bytes()).unwrap();
+    }
+
+    eng_a.remove_peer_async("studio-east").await.unwrap();
+    assert!(
+        !contact_path.exists(),
+        ".contact must be deleted on remove_peer"
+    );
+    assert!(!meta_path.exists(), ".meta must be deleted on remove_peer");
+    assert!(
+        seq_path.exists(),
+        ".seq MUST be preserved for anti-replay safety"
+    );
+    assert!(
+        floor_path.exists(),
+        ".floor MUST be preserved for anti-replay safety"
+    );
+
+    let snap_removed = eng_a.snapshot_json();
+    assert!(snap_removed.contains("\"running\":true"));
+    assert!(snap_removed.contains("\"peers_total\":0"));
+
+    // 4. Test DurableStore::inspect_saved_peers name hydration on fresh engine without vpn_desktop_state.tsv.
+    eng_a.stop_async().await.unwrap();
+    eng_b.stop_async().await.unwrap();
+
+    // Remove vpn_desktop_state.tsv from dir_b and write a .meta name via DurableStore if needed,
+    // then open a brand-new VpnEngine on dir_b and verify peer name hydration!
+    let tsv_b = dir_b.path().join("vpn_desktop_state.tsv");
+    let _ = std::fs::remove_file(&tsv_b);
+    {
+        let store_b = ncmesh::store::DurableStore::open(dir_b.path()).unwrap();
+        let a_pk = ncmesh::store::DurableStore::read_only_identity(dir_a.path(), None)
+            .unwrap()
+            .unwrap();
+        store_b
+            .save_peer(&a_pk, Some("hydrated-alpha"), &[], &[], &[])
+            .unwrap();
+    }
+    let eng_b2 =
+        VpnEngine::new(VpnConfig::new(dir_b.path(), "127.0.0.1:0".parse().unwrap())).unwrap();
+    let hydrated_snap = eng_b2.snapshot_json();
+    assert!(
+        hydrated_snap.contains("\"name\":\"hydrated-alpha\""),
+        "expected DurableStore saved peer name hydration on startup:\n{hydrated_snap}"
+    );
+}
+
+#[test]
+fn c_ffi_rename_remove_and_ping_peer_validate_args_and_operate_cleanly() {
+    use ncmesh_vpn_core::ffi;
+
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+
+    let state_a_c = CString::new(dir_a.path().to_str().unwrap()).unwrap();
+    let state_b_c = CString::new(dir_b.path().to_str().unwrap()).unwrap();
+    let listen_c = CString::new("127.0.0.1:0").unwrap();
+    let name_a_c = CString::new("ffi-a").unwrap();
+    let name_b_c = CString::new("ffi-b").unwrap();
+
+    let ha = unsafe {
+        ffi::ncmesh_vpn_create(
+            state_a_c.as_ptr(),
+            std::ptr::null(),
+            name_a_c.as_ptr(),
+            listen_c.as_ptr(),
+            false,
+            false,
+        )
+    };
+    let hb = unsafe {
+        ffi::ncmesh_vpn_create(
+            state_b_c.as_ptr(),
+            std::ptr::null(),
+            name_b_c.as_ptr(),
+            listen_c.as_ptr(),
+            false,
+            false,
+        )
+    };
+    assert!(!ha.is_null() && !hb.is_null());
+
+    // Null / invalid args return ERR_INVALID_ARG
+    let dummy_c = CString::new("peer").unwrap();
+    assert_eq!(
+        unsafe {
+            ffi::ncmesh_vpn_rename_peer(std::ptr::null_mut(), dummy_c.as_ptr(), dummy_c.as_ptr())
+        },
+        ffi::NCMESH_VPN_ERR_INVALID_ARG
+    );
+    assert_eq!(
+        unsafe { ffi::ncmesh_vpn_remove_peer(std::ptr::null_mut(), dummy_c.as_ptr()) },
+        ffi::NCMESH_VPN_ERR_INVALID_ARG
+    );
+    assert_eq!(
+        unsafe { ffi::ncmesh_vpn_ping_peer(ha, dummy_c.as_ptr()) },
+        ffi::NCMESH_VPN_ERR_NOT_STARTED
+    );
+
+    assert_eq!(unsafe { ffi::ncmesh_vpn_start(ha) }, ffi::NCMESH_VPN_OK);
+    assert_eq!(unsafe { ffi::ncmesh_vpn_start(hb) }, ffi::NCMESH_VPN_OK);
+
+    let uri_ptr = unsafe { ffi::ncmesh_vpn_share_uri(hb, true, false, true) };
+    assert!(!uri_ptr.is_null());
+    assert_eq!(
+        unsafe { ffi::ncmesh_vpn_pair_uri(ha, uri_ptr) },
+        ffi::NCMESH_VPN_OK
+    );
+    unsafe { ffi::ncmesh_vpn_free_string(uri_ptr) };
+
+    // Wait for connection
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let p = unsafe { ffi::ncmesh_vpn_snapshot_json(ha) };
+        let snap = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+        unsafe { ffi::ncmesh_vpn_free_string(p) };
+        if snap.contains("\"peers_online\":1") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "FFI peers failed to connect");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Rename via FFI
+    let old_c = CString::new("ffi-b").unwrap();
+    let renamed_c = CString::new("ffi-renamed").unwrap();
+    assert_eq!(
+        unsafe { ffi::ncmesh_vpn_rename_peer(ha, old_c.as_ptr(), renamed_c.as_ptr()) },
+        ffi::NCMESH_VPN_OK
+    );
+
+    // Ping via FFI using the new name
+    assert_eq!(
+        unsafe { ffi::ncmesh_vpn_ping_peer(ha, renamed_c.as_ptr()) },
+        ffi::NCMESH_VPN_OK
+    );
+
+    // Remove via FFI
+    assert_eq!(
+        unsafe { ffi::ncmesh_vpn_remove_peer(ha, renamed_c.as_ptr()) },
+        ffi::NCMESH_VPN_OK
+    );
+    assert_eq!(
+        unsafe { ffi::ncmesh_vpn_remove_peer(ha, renamed_c.as_ptr()) },
+        ffi::NCMESH_VPN_ERR_NOT_FOUND
+    );
+
+    unsafe {
+        ffi::ncmesh_vpn_destroy(ha);
+        ffi::ncmesh_vpn_destroy(hb);
+    }
+}
+
+#[tokio::test]
+async fn live_hostname_add_relay_and_restore_defaults_do_not_restart_service() {
+    let dir = tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_port = listener.local_addr().unwrap().port();
+    let accept_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
+
+    let mut cfg = VpnConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+    cfg.use_default_relays = false;
+    cfg.settings = VpnSettings::default()
+        .with_dns_lookup_timeout(Duration::from_millis(200))
+        .with_relay_probe_timeout(Duration::from_millis(200));
+
+    let eng = VpnEngine::new(cfg).unwrap();
+    eng.start_async().await.unwrap();
+
+    // Ephemeral port chosen by OS on first bind; a MeshService restart would rebind a different port.
+    let initial_listen = eng.local_identity().unwrap().listen_addr;
+
+    // Adding a hostname relay while running must NOT restart MeshService.
+    let tcp_host = format!("localhost:{tcp_port}");
+    eng.add_relay_async(&tcp_host, true).await.unwrap();
+    assert_eq!(
+        eng.local_identity().unwrap().listen_addr,
+        initial_listen,
+        "add_relay_async(hostname) must hot-register via DNS task without restarting MeshService"
+    );
+
+    // Wait for background DNS resolution + probe to mark localhost TCP relay healthy.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = eng.snapshot_json();
+        if snap.contains("\"healthy_relays\":1") && !snap.contains("\"ips\":\"Resolving…\"") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "hostname relay was not resolved/probed live:\n{snap}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Restoring default relays while running must also NOT restart MeshService.
+    eng.restore_default_relays_async().await.unwrap();
+    assert_eq!(
+        eng.local_identity().unwrap().listen_addr,
+        initial_listen,
+        "restore_default_relays_async must not restart MeshService"
+    );
+
+    eng.stop_async().await.unwrap();
+    accept_task.abort();
+}
+
+fn verify_ipv4_udp_checksums(pkt: &[u8]) {
+    fn acc(mut sum: u32, data: &[u8]) -> u32 {
+        let mut i = 0;
+        while i + 1 < data.len() {
+            sum = sum.wrapping_add(u32::from(u16::from_be_bytes([data[i], data[i + 1]])));
+            i += 2;
+        }
+        if i < data.len() {
+            sum = sum.wrapping_add(u32::from(data[i]) << 8);
+        }
+        sum
+    }
+    fn fin(mut sum: u32) -> u16 {
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+    let ihl = usize::from(pkt[0] & 0x0f) * 4;
+    assert_eq!(fin(acc(0, &pkt[..ihl])), 0, "invalid IPv4 header checksum");
+    let udp_len = u16::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5]]);
+    let mut sum = 0u32;
+    sum = acc(sum, &pkt[12..16]);
+    sum = acc(sum, &pkt[16..20]);
+    sum = acc(sum, &[0, 17]);
+    sum = acc(sum, &udp_len.to_be_bytes());
+    sum = acc(sum, &pkt[ihl..ihl + usize::from(udp_len)]);
+    assert_eq!(fin(sum), 0, "invalid IPv4 UDP checksum");
+}
+
+fn verify_ipv6_udp_checksum(pkt: &[u8]) {
+    fn acc(mut sum: u32, data: &[u8]) -> u32 {
+        let mut i = 0;
+        while i + 1 < data.len() {
+            sum = sum.wrapping_add(u32::from(u16::from_be_bytes([data[i], data[i + 1]])));
+            i += 2;
+        }
+        if i < data.len() {
+            sum = sum.wrapping_add(u32::from(data[i]) << 8);
+        }
+        sum
+    }
+    fn fin(mut sum: u32) -> u16 {
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+    let payload_len = usize::from(u16::from_be_bytes([pkt[4], pkt[5]]));
+    let mut sum = 0u32;
+    sum = acc(sum, &pkt[8..24]);
+    sum = acc(sum, &pkt[24..40]);
+    sum = acc(sum, &(payload_len as u32).to_be_bytes());
+    sum = acc(sum, &[0, 0, 0, 17]);
+    sum = acc(sum, &pkt[40..40 + payload_len]);
+    assert_eq!(fin(sum), 0, "invalid IPv6 UDP checksum");
+}
+
+#[tokio::test]
+async fn two_node_canonical_to_shifted_ipv4_and_ipv6_translation_with_anti_spoof() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+
+    let shifted_v6 = Ipv6Cidr::parse_cidr("fd6e::/16").unwrap();
+    let shifted_v4 = Ipv4Cidr::parse_cidr("198.18.0.0/15").unwrap();
+    let shifted_plan = AddressSpacePlan::from_prefixes(
+        shifted_v6,
+        Some(shifted_v4),
+        Some("Shifted from fd00::/16 (overlaps utun9: fd00:1234::/64)".to_string()),
+        Some("Shifted from 100.64.0.0/10 (overlaps utun4: 100.64.0.6/32)".to_string()),
+    );
+
+    let mut cfg_a = VpnConfig::new(dir_a.path(), "127.0.0.1:0".parse::<SocketAddr>().unwrap());
+    cfg_a.node_name = Some("alpha".to_string());
+    cfg_a.address_space_override = Some(AddressSpacePlan::canonical());
+    cfg_a.settings = VpnSettings::default().with_status_poll_interval(Duration::from_millis(50));
+
+    let mut cfg_b = VpnConfig::new(dir_b.path(), "127.0.0.1:0".parse::<SocketAddr>().unwrap());
+    cfg_b.node_name = Some("beta".to_string());
+    cfg_b.address_space_override = Some(shifted_plan);
+    cfg_b.settings = VpnSettings::default().with_status_poll_interval(Duration::from_millis(50));
+
+    let eng_a = VpnEngine::new(cfg_a).unwrap();
+    let eng_b = VpnEngine::new(cfg_b).unwrap();
+
+    let (tx_a_in, mut rx_a_in) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, u8)>();
+    let (tx_b_in, mut rx_b_in) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, u8)>();
+    eng_a.set_inbound_callback(Some(Arc::new(move |pkt, af| {
+        let _ = tx_a_in.send((pkt.to_vec(), af));
+    })));
+    eng_b.set_inbound_callback(Some(Arc::new(move |pkt, af| {
+        let _ = tx_b_in.send((pkt.to_vec(), af));
+    })));
+
+    eng_a.start_async().await.unwrap();
+    eng_b.start_async().await.unwrap();
+
+    let id_a = eng_a.local_identity().unwrap();
+    let id_b = eng_b.local_identity().unwrap();
+
+    // Node A is canonical (`fd00::/16` + `100.64.0.0/10`), Node B is shifted (`fd6e::/16` + `198.18.0.0/15`).
+    assert!(AddressSpacePlan::canonical_ipv6_cidr().contains(id_a.overlay_ipv6));
+    assert!(AddressSpacePlan::canonical_ipv4_cidr().contains(id_a.cgnat_ipv4));
+    assert!(shifted_v6.contains(id_b.overlay_ipv6));
+    assert!(shifted_v4.contains(id_b.cgnat_ipv4));
+    assert_eq!(id_b.canonical_ipv6, id_b.node_id.overlay_ipv6());
+
+    let uri_b = eng_b.share_uri_async(true, false, true).await.unwrap();
+    eng_a.pair_uri_async(&uri_b).await.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let snap_a = eng_a.snapshot_json();
+        let snap_b = eng_b.snapshot_json();
+        if snap_a.contains("\"peers_online\":1") && snap_b.contains("\"peers_online\":1") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "canonical <-> shifted nodes failed to connect:\nA={snap_a}\nB={snap_b}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Verify snapshot & diagnostics expose shifted address-space metadata on Node B.
+    let snap_b = eng_b.snapshot_json();
+    for expected in [
+        "\"overlay_ipv6_prefix\":\"fd6e::/16\"",
+        "\"cgnat_ipv4_prefix\":\"198.18.0.0/15\"",
+        "\"overlay_ipv6_dns\":\"fd6e::53\"",
+        "\"cgnat_ipv4_dns\":\"198.18.0.53\"",
+        "\"overlay_ipv6_shifted\":true",
+        "\"cgnat_ipv4_shifted\":true",
+        "overlaps utun4: 100.64.0.6/32",
+        "overlaps utun9: fd00:1234::/64",
+    ] {
+        assert!(
+            snap_b.contains(expected),
+            "missing `{expected}` in Node B snapshot:\n{snap_b}"
+        );
+    }
+    let diag_b = eng_b.diagnostics_text();
+    assert!(diag_b.contains("overlay=fd6e::/16"));
+    assert!(diag_b.contains("cgnat=198.18.0.0/15"));
+    assert!(diag_b.contains("ipv4_shift:"));
+    assert!(diag_b.contains("ipv6_shift:"));
+
+    // Compute what each side sees for its peer in its own host address space:
+    let default_settings = VpnSettings::default();
+    let a_seen_by_b_v6 = shifted_v6.map_canonical_ipv6(id_a.canonical_ipv6);
+    let a_seen_by_b_v4 = shifted_v4.derive_host_ip(&id_a.node_id, &default_settings);
+    let b_seen_by_a_v6 = id_b.canonical_ipv6;
+    let b_seen_by_a_v4 = id_b.canonical_ipv4;
+
+    // 1. Shifted split-DNS REFUSED on Node B (`fd6e::53` and `198.18.0.53`).
+    let q_ext = build_dns_query(0x1111, "example.com", 1);
+    let dns_v4_pkt = build_ipv4_udp_packet(
+        id_b.cgnat_ipv4,
+        Ipv4Addr::new(198, 18, 0, 53),
+        51000,
+        53,
+        &q_ext,
+    );
+    eng_b.inject_outbound_packet(&dns_v4_pkt).unwrap();
+    let (dns_rep4, af4) = tokio::time::timeout(Duration::from_secs(2), rx_b_in.recv())
+        .await
+        .expect("shifted v4 DNS REFUSED timeout")
+        .unwrap();
+    assert_eq!(af4, 4);
+    assert_eq!(u16::from_be_bytes([dns_rep4[30], dns_rep4[31]]) & 0x000f, 5);
+
+    // 2. IPv4 UDP: Node A (canonical 100.64/10) -> Node B (shifted 198.18/15)
+    let payload_v4_ab = b"canonical-to-shifted-ipv4-payload";
+    let pkt_v4_ab =
+        build_ipv4_udp_packet(id_a.cgnat_ipv4, b_seen_by_a_v4, 41000, 41001, payload_v4_ab);
+    eng_a.inject_outbound_packet(&pkt_v4_ab).unwrap();
+    let (got_b_v4, af_b_v4) = tokio::time::timeout(Duration::from_secs(3), rx_b_in.recv())
+        .await
+        .expect("B did not receive translated IPv4 packet")
+        .unwrap();
+    assert_eq!(af_b_v4, 4);
+    verify_ipv4_udp_checksums(&got_b_v4);
+    let parsed_b_v4 = parse_ip_packet(&got_b_v4, &VpnSettings::default()).unwrap();
+    assert_eq!(parsed_b_v4.src_ip, IpAddr::V4(a_seen_by_b_v4));
+    assert_eq!(parsed_b_v4.dst_ip, IpAddr::V4(id_b.cgnat_ipv4));
+    assert_eq!(&got_b_v4[parsed_b_v4.payload_offset + 8..], payload_v4_ab);
+
+    // 3. IPv4 UDP: Node B (shifted 198.18/15) -> Node A (canonical 100.64/10)
+    let payload_v4_ba = b"shifted-to-canonical-ipv4-reply";
+    let pkt_v4_ba =
+        build_ipv4_udp_packet(id_b.cgnat_ipv4, a_seen_by_b_v4, 41001, 41000, payload_v4_ba);
+    eng_b.inject_outbound_packet(&pkt_v4_ba).unwrap();
+    let (got_a_v4, af_a_v4) = tokio::time::timeout(Duration::from_secs(3), rx_a_in.recv())
+        .await
+        .expect("A did not receive translated IPv4 reply")
+        .unwrap();
+    assert_eq!(af_a_v4, 4);
+    verify_ipv4_udp_checksums(&got_a_v4);
+    let parsed_a_v4 = parse_ip_packet(&got_a_v4, &VpnSettings::default()).unwrap();
+    assert_eq!(parsed_a_v4.src_ip, IpAddr::V4(b_seen_by_a_v4));
+    assert_eq!(parsed_a_v4.dst_ip, IpAddr::V4(id_a.cgnat_ipv4));
+    assert_eq!(&got_a_v4[parsed_a_v4.payload_offset + 8..], payload_v4_ba);
+
+    // 4. IPv6 UDP: Node A (canonical fd00::/16) -> Node B (shifted fd6e::/16)
+    let payload_v6_ab = b"canonical-to-shifted-ipv6-payload";
+    let pkt_v6_ab = build_ipv6_udp_packet(
+        id_a.overlay_ipv6,
+        b_seen_by_a_v6,
+        42000,
+        42001,
+        payload_v6_ab,
+    );
+    eng_a.inject_outbound_packet(&pkt_v6_ab).unwrap();
+    let (got_b_v6, af_b_v6) = tokio::time::timeout(Duration::from_secs(3), rx_b_in.recv())
+        .await
+        .expect("B did not receive translated IPv6 packet")
+        .unwrap();
+    assert_eq!(af_b_v6, 6);
+    verify_ipv6_udp_checksum(&got_b_v6);
+    let parsed_b_v6 = parse_ip_packet(&got_b_v6, &VpnSettings::default()).unwrap();
+    assert_eq!(parsed_b_v6.src_ip, IpAddr::V6(a_seen_by_b_v6));
+    assert_eq!(parsed_b_v6.dst_ip, IpAddr::V6(id_b.overlay_ipv6));
+    assert_eq!(&got_b_v6[parsed_b_v6.payload_offset + 8..], payload_v6_ab);
+
+    // 5. IPv6 UDP: Node B (shifted fd6e::/16) -> Node A (canonical fd00::/16)
+    let payload_v6_ba = b"shifted-to-canonical-ipv6-reply";
+    let pkt_v6_ba = build_ipv6_udp_packet(
+        id_b.overlay_ipv6,
+        a_seen_by_b_v6,
+        42001,
+        42000,
+        payload_v6_ba,
+    );
+    eng_b.inject_outbound_packet(&pkt_v6_ba).unwrap();
+    let (got_a_v6, af_a_v6) = tokio::time::timeout(Duration::from_secs(3), rx_a_in.recv())
+        .await
+        .expect("A did not receive translated IPv6 reply")
+        .unwrap();
+    assert_eq!(af_a_v6, 6);
+    verify_ipv6_udp_checksum(&got_a_v6);
+    let parsed_a_v6 = parse_ip_packet(&got_a_v6, &VpnSettings::default()).unwrap();
+    assert_eq!(parsed_a_v6.src_ip, IpAddr::V6(b_seen_by_a_v6));
+    assert_eq!(parsed_a_v6.dst_ip, IpAddr::V6(id_a.overlay_ipv6));
+    assert_eq!(&got_a_v6[parsed_a_v6.payload_offset + 8..], payload_v6_ba);
+
+    // 6. Strict anti-spoof still holds on BOTH sides across shifted <-> canonical boundaries!
+    let spoof_a_v4 = build_ipv4_udp_packet(
+        Ipv4Addr::new(100, 64, 99, 99),
+        b_seen_by_a_v4,
+        43000,
+        43001,
+        b"spoof4",
+    );
+    let spoof_a_v6 = build_ipv6_udp_packet(
+        "fd00:dead::99".parse().unwrap(),
+        b_seen_by_a_v6,
+        43002,
+        43003,
+        b"spoof6",
+    );
+    let sentinel_b = build_ipv6_udp_packet(
+        id_a.overlay_ipv6,
+        b_seen_by_a_v6,
+        43004,
+        43005,
+        b"sentinel-b",
+    );
+    eng_a.inject_outbound_packet(&spoof_a_v4).unwrap();
+    eng_a.inject_outbound_packet(&spoof_a_v6).unwrap();
+    eng_a.inject_outbound_packet(&sentinel_b).unwrap();
+    let (got_sb, _) = tokio::time::timeout(Duration::from_secs(3), rx_b_in.recv())
+        .await
+        .expect("B did not receive sentinel")
+        .unwrap();
+    assert_eq!(&got_sb[48..], b"sentinel-b");
+    assert!(eng_b.diagnostics_text().contains("spoof_drops=2"));
+
+    let spoof_b_v4 = build_ipv4_udp_packet(
+        Ipv4Addr::new(198, 18, 99, 99),
+        a_seen_by_b_v4,
+        44000,
+        44001,
+        b"spoof4b",
+    );
+    let spoof_b_v6 = build_ipv6_udp_packet(
+        "fd6e:dead::99".parse().unwrap(),
+        a_seen_by_b_v6,
+        44002,
+        44003,
+        b"spoof6b",
+    );
+    let sentinel_a = build_ipv6_udp_packet(
+        id_b.overlay_ipv6,
+        a_seen_by_b_v6,
+        44004,
+        44005,
+        b"sentinel-a",
+    );
+    eng_b.inject_outbound_packet(&spoof_b_v4).unwrap();
+    eng_b.inject_outbound_packet(&spoof_b_v6).unwrap();
+    eng_b.inject_outbound_packet(&sentinel_a).unwrap();
+    let (got_sa, _) = tokio::time::timeout(Duration::from_secs(3), rx_a_in.recv())
+        .await
+        .expect("A did not receive sentinel")
+        .unwrap();
+    assert_eq!(&got_sa[48..], b"sentinel-a");
+    assert!(eng_a.diagnostics_text().contains("spoof_drops=2"));
+
+    eng_a.stop_async().await.unwrap();
+    eng_b.stop_async().await.unwrap();
+}
+
+#[test]
+fn ipv4_exhaustion_auto_disables_cgnat_and_exposes_unavailable_in_snapshot() {
+    let dir = tempdir().unwrap();
+    let mut cfg = VpnConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+    cfg.address_space_override = Some(AddressSpacePlan::from_prefixes(
+        AddressSpacePlan::canonical_ipv6_cidr(),
+        None,
+        None,
+        Some("All IPv4 overlay candidates conflicted; using IPv6-only overlay".to_string()),
+    ));
+    let eng = VpnEngine::new(cfg).unwrap();
+
+    let snap = eng.snapshot_json();
+    assert!(snap.contains("\"cgnat_ipv4_enabled\":false"), "{snap}");
+    assert!(
+        snap.contains("\"cgnat_ipv4_prefix\":\"unavailable\""),
+        "{snap}"
+    );
+    assert!(snap.contains("\"cgnat_ipv4_dns\":null"), "{snap}");
+    assert!(snap.contains("\"cgnat_ipv4_shifted\":true"), "{snap}");
+    assert!(snap.contains("IPv6-only"), "{snap}");
+
+    // Attempting to re-enable CGNAT IPv4 when unavailable must stay disabled safely.
+    eng.set_cgnat_ipv4(true).unwrap();
+    let snap2 = eng.snapshot_json();
+    assert!(snap2.contains("\"cgnat_ipv4_enabled\":false"), "{snap2}");
+}
+
+#[test]
+fn shifted_exit_node_routing_never_leaks_canonical_or_active_overlay_prefixes() {
+    let settings = VpnSettings::default();
+    let shifted_plan = AddressSpacePlan::from_prefixes(
+        Ipv6Cidr::parse_cidr("fd6e::/16").unwrap(),
+        Some(Ipv4Cidr::parse_cidr("198.18.0.0/15").unwrap()),
+        Some("test v6 shift".to_string()),
+        Some("test v4 shift".to_string()),
+    );
+    let local_id = NodeId([0x11; 48]);
+    let exit_id = NodeId([0x22; 48]);
+    let local = LocalIdentity::from_node_id_with_plan(
+        local_id,
+        Some("client-mac"),
+        "127.0.0.1:51820".parse().unwrap(),
+        &shifted_plan,
+        &settings,
+    );
+    let mut router = Router::with_address_space(local, shifted_plan, settings);
+    router.upsert_peer(exit_id, Some("exit-box"), None).unwrap();
+    assert!(router.set_peer_exit_allowed(exit_id, true));
+    router.set_active_exit_node(Some(exit_id)).unwrap();
+
+    // Public internet destinations still route via Exit Node
+    assert_eq!(
+        router.resolve_outbound(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), true),
+        OutboundRoute::ExitNode(exit_id)
+    );
+    assert_eq!(
+        router.resolve_outbound(IpAddr::V6("2606:4700:4700::1111".parse().unwrap()), true),
+        OutboundRoute::ExitNode(exit_id)
+    );
+
+    // BOTH canonical and active shifted overlay prefixes MUST Drop (never leak to Exit Node!)
+    for forbidden in [
+        IpAddr::V6("fd00::53".parse().unwrap()),
+        IpAddr::V6("fd00:dead::1".parse().unwrap()),
+        IpAddr::V6("fd6e::53".parse().unwrap()),
+        IpAddr::V6("fd6e:dead::1".parse().unwrap()),
+        IpAddr::V4(Ipv4Addr::new(100, 64, 0, 53)),
+        IpAddr::V4(Ipv4Addr::new(100, 64, 9, 9)),
+        IpAddr::V4(Ipv4Addr::new(198, 18, 0, 53)),
+        IpAddr::V4(Ipv4Addr::new(198, 19, 42, 42)),
+    ] {
+        assert_eq!(
+            router.resolve_outbound(forbidden, true),
+            OutboundRoute::Drop,
+            "overlay destination {forbidden} must NEVER leak to exit node"
+        );
+    }
+}
+
+#[test]
+fn subdomain_dns_does_not_collapse_dots_into_subhost_peer() {
+    use ncmesh_vpn_core::DnsLookup;
+    let settings = VpnSettings::default();
+    let local = LocalIdentity::from_node_id(
+        NodeId([0x01; 48]),
+        Some("macbook"),
+        "127.0.0.1:51820".parse().unwrap(),
+        &settings,
+    );
+    let mut router = Router::new(local.clone(), settings.clone());
+    let subhost_id = NodeId([0x22; 48]);
+    let host_id = NodeId([0x33; 48]);
+
+    // Case 1: Only `subhost` exists (NO peer named `host`).
+    // Querying `sub.host.mesh` MUST return NXDOMAIN (rcode 3), NOT resolve to `subhost`!
+    router
+        .upsert_peer(subhost_id, Some("subhost"), None)
+        .unwrap();
+    let q_sub_host = build_dns_query(0x7777, "sub.host.mesh", 28);
+    let pkt = build_ipv6_udp_packet(
+        local.overlay_ipv6,
+        settings.dns().server_ipv6(),
+        53000,
+        53,
+        &q_sub_host,
+    );
+    let parsed = parse_ip_packet(&pkt, &settings).unwrap();
+    let SplitDnsOutcome::Reply { packet: rep, af } = maybe_answer_mesh_dns(
+        &pkt,
+        &parsed,
+        &router,
+        true,
+        settings.dns().server_ipv6(),
+        Some(settings.dns().server_ipv4()),
+        &settings,
+    ) else {
+        panic!("expected DNS reply for sub.host.mesh");
+    };
+    assert_eq!(af, 6);
+    assert_eq!(
+        u16::from_be_bytes([rep[50], rep[51]]) & 0x000f,
+        3,
+        "sub.host.mesh must return NXDOMAIN when only `subhost` exists"
+    );
+    assert_eq!(router.lookup_mesh_host("sub.host"), None);
+
+    // Case 2: Add `host` alongside `subhost`. `sub.host.mesh` MUST resolve strictly to `host`!
+    router.upsert_peer(host_id, Some("host"), None).unwrap();
+    let host_v6 = router.peer(&host_id).unwrap().overlay_ipv6;
+    let subhost_v6 = router.peer(&subhost_id).unwrap().overlay_ipv6;
+    assert_ne!(host_v6, subhost_v6);
+
+    let SplitDnsOutcome::Reply { packet: rep2, .. } = maybe_answer_mesh_dns(
+        &pkt,
+        &parsed,
+        &router,
+        true,
+        settings.dns().server_ipv6(),
+        Some(settings.dns().server_ipv4()),
+        &settings,
+    ) else {
+        panic!("expected DNS reply for sub.host.mesh");
+    };
+    assert_eq!(u16::from_be_bytes([rep2[50], rep2[51]]) & 0x000f, 0);
+    let ans_v6_bytes: [u8; 16] = rep2[rep2.len() - 16..].try_into().unwrap();
+    assert_eq!(Ipv6Addr::from(ans_v6_bytes), host_v6);
+    assert_eq!(
+        router.lookup_mesh_host("sub.host").map(|(v6, _)| v6),
+        Some(host_v6)
+    );
+    assert_eq!(
+        router.lookup_mesh_host("subhost").map(|(v6, _)| v6),
+        Some(subhost_v6)
+    );
+}
+
+#[test]
+fn uri_preview_fast_fails_oversized_input_before_redaction() {
+    let settings = VpnSettings::default();
+    let max_len = settings.limits().max_ffi_uri_len();
+    let oversized = format!(
+        "ncmesh://priv_{}@relay.example.com:443?secret=topsecret",
+        "a".repeat(max_len + 1024)
+    );
+    assert!(oversized.len() > max_len);
+
+    let preview = UriPreview::parse(&oversized, &settings);
+    assert!(!preview.valid);
+    assert_eq!(
+        preview.error.as_deref(),
+        Some("URI exceeds maximum allowed length")
+    );
+    assert!(
+        preview.redacted_uri.is_empty(),
+        "oversized URI must fail before calling redact_uri"
+    );
+    assert!(!preview.has_query_params);
+}
+
+#[tokio::test]
+async fn sandboxed_sysx_handoff_exports_probe_source_conflicts_and_route_event() {
+    use ncmesh_vpn_core::{
+        HostOccupiedRanges, HostProbeMetadata, merge_occupied_ranges, parse_occupied_cidrs,
+        select_address_space,
+    };
+
+    let settings = VpnSettings::default();
+    let mut base = HostOccupiedRanges {
+        ipv4: vec![(
+            "utun4".into(),
+            Ipv4Cidr::parse_cidr("100.64.0.6/32").unwrap(),
+        )],
+        ipv6: vec![],
+        sysctl_routes_readable: false,
+        host_handoff_routes_count: 0,
+        probe_source_summary: HostProbeMetadata::build_summary(false, 0),
+        ..HostOccupiedRanges::default()
+    };
+    let handoff = parse_occupied_cidrs("en0\t198.18.0.0/15\n", &settings);
+    merge_occupied_ranges(&mut base, &handoff, &[], &[]);
+    let plan = select_address_space(&base, &settings);
+    assert_eq!(
+        plan.ipv4_prefix,
+        Some(Ipv4Cidr::parse_cidr("172.31.0.0/16").unwrap())
+    );
+    assert_eq!(plan.detected_conflicts.len(), 2);
+
+    let dir = tempdir().unwrap();
+    let mut cfg = VpnConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+    cfg.address_space_override = Some(plan);
+    let eng = VpnEngine::new(cfg).unwrap();
+    eng.start_async().await.unwrap();
+
+    let snap = eng.snapshot_json();
+    assert!(
+        snap.contains("\"overlay_ipv6_prefix\":\"fd00::/16\""),
+        "{snap}"
+    );
+    assert!(
+        snap.contains("\"cgnat_ipv4_prefix\":\"172.31.0.0/16\""),
+        "{snap}"
+    );
+    assert!(
+        snap.contains("\"address_space_probe_source\":\"getifaddrs + host handoff (1 route)\""),
+        "{snap}"
+    );
+    assert!(
+        snap.contains("100.64.0.0/10 skipped — overlaps utun4 (100.64.0.6/32)"),
+        "{snap}"
+    );
+    assert!(
+        snap.contains("198.18.0.0/15 skipped — overlaps en0 (198.18.0.0/15)"),
+        "{snap}"
+    );
+    assert!(
+        snap.contains("Address space: fd00::/16 · 172.31.0.0/16"),
+        "{snap}"
+    );
+    assert!(
+        snap.contains("Probe: getifaddrs + host handoff (1 route)"),
+        "{snap}"
+    );
+
+    let diag = eng.diagnostics_text();
+    assert!(
+        diag.contains("address_space_probe_source: getifaddrs + host handoff (1 route)"),
+        "{diag}"
+    );
+    assert!(
+        diag.contains(
+            "address_space_conflict: 100.64.0.0/10 skipped — overlaps utun4 (100.64.0.6/32)"
+        ),
+        "{diag}"
+    );
+    assert!(
+        diag.contains(
+            "address_space_conflict: 198.18.0.0/15 skipped — overlaps en0 (198.18.0.0/15)"
+        ),
+        "{diag}"
+    );
+
+    eng.stop_async().await.unwrap();
+}
+
+#[test]
+fn ffi_probe_host_occupied_cidrs_and_create_with_host_routes() {
+    use std::ffi::{CStr, CString};
+
+    use ncmesh_vpn_core::ffi::{
+        ncmesh_vpn_create_with_host_routes, ncmesh_vpn_destroy, ncmesh_vpn_free_string,
+        ncmesh_vpn_probe_host_occupied_cidrs, ncmesh_vpn_snapshot_json,
+    };
+    use ncmesh_vpn_core::parse_occupied_cidrs;
+
+    // 1. Live smoke test of host route probing C ABI.
+    let raw_ptr = ncmesh_vpn_probe_host_occupied_cidrs();
+    assert!(
+        !raw_ptr.is_null(),
+        "probe_host_occupied_cidrs returned NULL"
+    );
+    let probed = unsafe { CStr::from_ptr(raw_ptr) }
+        .to_str()
+        .unwrap()
+        .to_string();
+    unsafe { ncmesh_vpn_free_string(raw_ptr) };
+
+    let settings = VpnSettings::default();
+    assert!(probed.len() <= settings.addr_space().max_handoff_cidrs_bytes());
+    let parsed = parse_occupied_cidrs(&probed, &settings);
+    #[cfg(unix)]
+    assert!(
+        !parsed.ipv4.is_empty() || !parsed.ipv6.is_empty(),
+        "expected non-empty host routes from live probe, got: {probed:?}"
+    );
+
+    // 2. Passing synthetic handoff routes via ncmesh_vpn_create_with_host_routes skips both 100.64 & 198.18.
+    let dir = tempdir().unwrap();
+    let state_dir_c = CString::new(dir.path().to_str().unwrap()).unwrap();
+    let node_name_c = CString::new("handoff-mac").unwrap();
+    let listen_c = CString::new("127.0.0.1:0").unwrap();
+    let extra_c = CString::new("utun4\t100.64.0.6/32\nen0\t198.18.0.0/15\n").unwrap();
+
+    let handle = unsafe {
+        ncmesh_vpn_create_with_host_routes(
+            state_dir_c.as_ptr(),
+            std::ptr::null(),
+            node_name_c.as_ptr(),
+            listen_c.as_ptr(),
+            false,
+            false,
+            extra_c.as_ptr(),
+        )
+    };
+    assert!(!handle.is_null(), "create_with_host_routes returned NULL");
+
+    let snap_ptr = unsafe { ncmesh_vpn_snapshot_json(handle) };
+    assert!(!snap_ptr.is_null());
+    let snap = unsafe { CStr::from_ptr(snap_ptr) }
+        .to_str()
+        .unwrap()
+        .to_string();
+    unsafe { ncmesh_vpn_free_string(snap_ptr) };
+    unsafe { ncmesh_vpn_destroy(handle) };
+
+    assert!(snap.contains("\"address_space_probe_source\":"), "{snap}");
+    assert!(snap.contains("host handoff (2 routes)"), "{snap}");
+    assert!(snap.contains("\"address_space_conflicts\":["), "{snap}");
+    assert!(snap.contains("100.64.0.0/10 skipped"), "{snap}");
+    assert!(snap.contains("198.18.0.0/15 skipped"), "{snap}");
+    assert!(
+        !snap.contains("\"cgnat_ipv4_prefix\":\"100.64.0.0/10\""),
+        "{snap}"
+    );
+    assert!(
+        !snap.contains("\"cgnat_ipv4_prefix\":\"198.18.0.0/15\""),
+        "{snap}"
+    );
+
+    // 3. Oversized extra_occupied_cidrs is safely rejected with NULL at the FFI boundary.
+    let oversized_len = settings.addr_space().max_handoff_cidrs_bytes() + 16;
+    let oversized_c = CString::new("a".repeat(oversized_len)).unwrap();
+    let rejected = unsafe {
+        ncmesh_vpn_create_with_host_routes(
+            state_dir_c.as_ptr(),
+            std::ptr::null(),
+            node_name_c.as_ptr(),
+            listen_c.as_ptr(),
+            false,
+            false,
+            oversized_c.as_ptr(),
+        )
+    };
+    assert!(
+        rejected.is_null(),
+        "oversized extra_occupied_cidrs must be rejected"
+    );
+}
