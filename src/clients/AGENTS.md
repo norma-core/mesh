@@ -30,10 +30,13 @@
 
 - Client-side Exit Node only (no macOS NAT exit-server mode).
 - `bundle-app.sh` builds unsigned `.liveLocal`-only `ncmesh.app`; signed SYSX requires
-  `build-signed-app.sh` (Apple Development: `packet-tunnel-provider`; Developer ID:
-  `packet-tunnel-provider-systemextension`).
-- App Sandbox may return `EPERM` on `sysctl(NET_RT_DUMP)` (`getifaddrs` fallback); `utunN` is
-  dynamic; stateless `UriPreview::parse` previews canonical prefixes.
+  `build-signed-app.sh` (auto-stamps `CURRENT_PROJECT_VERSION`; Apple Development uses
+  `packet-tunnel-provider`; Developer ID distribution requires
+  `packet-tunnel-provider-systemextension` + notarization).
+- Sandboxed SYSX gets `EPERM` on `sysctl(NET_RT_DUMP)`, so host-route handoff via
+  `ncmesh_vpn_probe_host_occupied_cidrs()` + `providerConfiguration` persistence is required
+  for full kernel route awareness; `utunN` is dynamic and detected via `UtunInterfaceDetector`
+  + `get_tunnel_info` IPC; stateless `UriPreview::parse` previews canonical prefixes.
 
 ## Local Verification
 
